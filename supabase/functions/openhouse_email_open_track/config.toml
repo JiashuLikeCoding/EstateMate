@@ -1,0 +1,2 @@
+name = "openhouse_email_open_track"
+verify_jwt = false

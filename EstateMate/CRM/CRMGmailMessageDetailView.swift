@@ -3,6 +3,7 @@ import SwiftUI
 struct CRMGmailMessageDetailView: View {
     let messageId: String
     let contactEmail: String
+    let contactId: UUID
 
     @Environment(\.dismiss) private var dismiss
 
@@ -85,6 +86,7 @@ struct CRMGmailMessageDetailView: View {
         .sheet(isPresented: $isReplyPresented) {
             NavigationStack {
                 CRMGmailReplyComposeView(
+                    contactId: contactId,
                     contactEmail: contactEmail,
                     defaultSubject: replySubject,
                     threadId: threadId,

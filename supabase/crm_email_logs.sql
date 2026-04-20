@@ -8,7 +8,11 @@ create table if not exists public.crm_email_logs (
   direction text not null default 'outbound', -- outbound|inbound
   subject text not null default '',
   body text not null default '',
+  delivery_status text,
+  error_message text,
+  provider_message_id text,
   sent_at timestamptz,
+  opened_at timestamptz,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
@@ -16,6 +20,9 @@ create table if not exists public.crm_email_logs (
 create index if not exists crm_email_logs_created_by_idx on public.crm_email_logs(created_by);
 create index if not exists crm_email_logs_contact_id_idx on public.crm_email_logs(contact_id);
 create index if not exists crm_email_logs_sent_at_idx on public.crm_email_logs(sent_at desc);
+create index if not exists crm_email_logs_opened_at_idx on public.crm_email_logs(opened_at desc);
+create index if not exists crm_email_logs_delivery_status_idx on public.crm_email_logs(delivery_status);
+create index if not exists crm_email_logs_provider_message_id_idx on public.crm_email_logs(provider_message_id);
 
 -- updated_at trigger
 create or replace function public.set_updated_at_timestamp()

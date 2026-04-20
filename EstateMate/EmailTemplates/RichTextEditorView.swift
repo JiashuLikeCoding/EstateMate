@@ -7,6 +7,52 @@
 
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
+
+private enum RichTextEditorDefaults {
+    static let emailFontSize: CGFloat = 16
+    static let emailFont = UIFont.systemFont(ofSize: emailFontSize)
+    static let emailColor = UIColor.label
+
+    static func normalizedEditorFont(from font: UIFont?) -> UIFont {
+        guard let font else { return emailFont }
+
+        let traits = font.fontDescriptor.symbolicTraits
+        var normalizedTraits = UIFontDescriptor.SymbolicTraits()
+        if traits.contains(.traitBold) {
+            normalizedTraits.insert(.traitBold)
+        }
+        if traits.contains(.traitItalic) {
+            normalizedTraits.insert(.traitItalic)
+        }
+
+        let baseDescriptor = emailFont.fontDescriptor
+        if let descriptor = baseDescriptor.withSymbolicTraits(normalizedTraits) {
+            return UIFont(descriptor: descriptor, size: emailFontSize)
+        }
+
+        switch normalizedTraits {
+        case let t where t.contains([.traitBold, .traitItalic]):
+            if let descriptor = baseDescriptor.withSymbolicTraits([.traitBold, .traitItalic]) {
+                return UIFont(descriptor: descriptor, size: emailFontSize)
+            }
+            return UIFont.boldSystemFont(ofSize: emailFontSize)
+        case let t where t.contains(.traitBold):
+            return UIFont.boldSystemFont(ofSize: emailFontSize)
+        case let t where t.contains(.traitItalic):
+            return UIFont.italicSystemFont(ofSize: emailFontSize)
+        default:
+            return emailFont
+        }
+    }
+
+    static var typingAttributes: [NSAttributedString.Key: Any] {
+        [
+            .font: emailFont,
+            .foregroundColor: emailColor
+        ]
+    }
+}
 
 /// A lightweight WYSIWYG editor backed by UITextView + NSAttributedString.
 ///
@@ -26,18 +72,20 @@ struct RichTextEditorView: UIViewRepresentable {
     var highlightVariables: Bool = true
 
     func makeUIView(context: Context) -> UITextView {
-        let tv = UITextView()
+        let tv = RichPastingTextView()
         tv.delegate = context.coordinator
         tv.isEditable = true
         tv.isSelectable = true
         tv.isScrollEnabled = true
+        tv.allowsEditingTextAttributes = true
         tv.backgroundColor = .clear
         tv.textContainerInset = UIEdgeInsets(top: 10, left: 8, bottom: 10, right: 8)
         tv.textContainer.lineFragmentPadding = 0
 
-        // Match the rest of the app's body text sizing.
-        tv.font = UIFont.preferredFont(forTextStyle: .body)
-        tv.textColor = UIColor.label
+        // Use a fixed, standard email font size so typed and pasted text stay consistent.
+        tv.font = RichTextEditorDefaults.emailFont
+        tv.textColor = RichTextEditorDefaults.emailColor
+        tv.typingAttributes = RichTextEditorDefaults.typingAttributes
 
         // Auto-detect links for WYSIWYG
         tv.dataDetectorTypes = [.link]
@@ -125,6 +173,85 @@ struct RichTextEditorView: UIViewRepresentable {
     }
 }
 
+private final class RichPastingTextView: UITextView {
+    override func paste(_ sender: Any?) {
+        if let attributed = richAttributedStringFromPasteboard() {
+            insertRichTextFromPasteboard(attributed)
+            return
+        }
+
+        super.paste(sender)
+    }
+
+    private func richAttributedStringFromPasteboard() -> NSAttributedString? {
+        let pasteboard = UIPasteboard.general
+
+        if let htmlData = pasteboard.data(forPasteboardType: UTType.html.identifier),
+           let attributed = try? NSAttributedString(
+                data: htmlData,
+                options: [
+                    .documentType: NSAttributedString.DocumentType.html,
+                    .characterEncoding: String.Encoding.utf8.rawValue
+                ],
+                documentAttributes: nil
+           ),
+           attributed.length > 0 {
+            return normalizedPastedText(attributed)
+        }
+
+        if let rtfData = pasteboard.data(forPasteboardType: UTType.rtf.identifier),
+           let attributed = try? NSAttributedString(
+                data: rtfData,
+                options: [
+                    .documentType: NSAttributedString.DocumentType.rtf
+                ],
+                documentAttributes: nil
+           ),
+           attributed.length > 0 {
+            return normalizedPastedText(attributed)
+        }
+
+        return nil
+    }
+
+    private func insertRichTextFromPasteboard(_ attributed: NSAttributedString) {
+        let mutable = NSMutableAttributedString(attributedString: attributedText ?? NSAttributedString(string: ""))
+        let range = selectedRange
+        let safeRange = NSRange(
+            location: min(max(range.location, 0), mutable.length),
+            length: min(max(range.length, 0), max(0, mutable.length - min(max(range.location, 0), mutable.length)))
+        )
+
+        mutable.replaceCharacters(in: safeRange, with: attributed)
+        self.attributedText = mutable
+        self.selectedRange = NSRange(location: safeRange.location + attributed.length, length: 0)
+
+        delegate?.textViewDidChange?(self)
+        delegate?.textViewDidChangeSelection?(self)
+    }
+
+    private func normalizedPastedText(_ attributed: NSAttributedString) -> NSAttributedString {
+        let mutable = NSMutableAttributedString(attributedString: attributed)
+        let fullRange = NSRange(location: 0, length: mutable.length)
+        let defaultFont = RichTextEditorDefaults.emailFont
+        let defaultColor = RichTextEditorDefaults.emailColor
+
+        if mutable.length == 0 {
+            return NSAttributedString(string: "", attributes: [.font: defaultFont, .foregroundColor: defaultColor])
+        }
+
+        mutable.enumerateAttributes(in: fullRange, options: []) { attrs, range, _ in
+            let normalizedFont = RichTextEditorDefaults.normalizedEditorFont(from: attrs[.font] as? UIFont)
+            mutable.addAttribute(.font, value: normalizedFont, range: range)
+            if attrs[.foregroundColor] == nil {
+                mutable.addAttribute(.foregroundColor, value: defaultColor, range: range)
+            }
+        }
+
+        return mutable
+    }
+}
+
 // MARK: - Editor-only variable highlighting
 
 private func applyVariableHighlight(to attributed: NSAttributedString) -> NSAttributedString {
@@ -147,7 +274,7 @@ private func applyVariableHighlight(to attributed: NSAttributedString) -> NSAttr
         mutable.addAttribute(.foregroundColor, value: tokenColor, range: r)
 
         mutable.enumerateAttribute(.font, in: r, options: []) { value, subRange, _ in
-            let baseFont = (value as? UIFont) ?? UIFont.preferredFont(forTextStyle: .body)
+            let baseFont = (value as? UIFont) ?? RichTextEditorDefaults.emailFont
             let descriptor = baseFont.fontDescriptor
             let traits = descriptor.symbolicTraits.union(.traitBold)
             if let newDescriptor = descriptor.withSymbolicTraits(traits) {
@@ -180,7 +307,7 @@ private func stripVariableHighlight(from attributed: NSAttributedString) -> NSAt
 
         // Also remove the bold we apply in the editor for tokens.
         mutable.enumerateAttribute(.font, in: r, options: []) { value, subRange, _ in
-            let baseFont = (value as? UIFont) ?? UIFont.preferredFont(forTextStyle: .body)
+            let baseFont = (value as? UIFont) ?? RichTextEditorDefaults.emailFont
             let descriptor = baseFont.fontDescriptor
             var traits = descriptor.symbolicTraits
             traits.remove(.traitBold)
@@ -214,14 +341,14 @@ struct RichTextFormatting {
         guard targetRange.length > 0 else { return attributed }
 
         mutable.enumerateAttribute(.font, in: targetRange, options: []) { value, subRange, _ in
-            let baseFont = (value as? UIFont) ?? UIFont.systemFont(ofSize: 16)
+            let baseFont = (value as? UIFont) ?? RichTextEditorDefaults.emailFont
             let newFont = apply(kind, to: baseFont)
             mutable.addAttribute(.font, value: newFont, range: subRange)
         }
 
         // Ensure whole string has a font attribute so HTML export is stable.
         if attributed.attribute(.font, at: 0, effectiveRange: nil) == nil {
-            mutable.addAttribute(.font, value: UIFont.systemFont(ofSize: 16), range: fullRange)
+            mutable.addAttribute(.font, value: RichTextEditorDefaults.emailFont, range: fullRange)
         }
 
         return mutable
@@ -232,6 +359,21 @@ struct RichTextFormatting {
         let targetRange = sanitize(range, within: attributed.length)
         guard targetRange.length > 0 else { return attributed }
         mutable.addAttribute(.foregroundColor, value: color, range: targetRange)
+        return mutable
+    }
+
+    static func adjustFontSize(by delta: CGFloat, in attributed: NSAttributedString, range: NSRange) -> NSAttributedString {
+        let mutable = NSMutableAttributedString(attributedString: attributed)
+        let targetRange = sanitize(range, within: attributed.length)
+        guard targetRange.length > 0 else { return attributed }
+
+        mutable.enumerateAttribute(.font, in: targetRange, options: []) { value, subRange, _ in
+            let baseFont = (value as? UIFont) ?? RichTextEditorDefaults.emailFont
+            let nextSize = min(max(baseFont.pointSize + delta, 10), 36)
+            let resized = UIFont(descriptor: baseFont.fontDescriptor, size: nextSize)
+            mutable.addAttribute(.font, value: resized, range: subRange)
+        }
+
         return mutable
     }
 
@@ -320,5 +462,67 @@ extension NSAttributedString {
         } catch {
             return NSAttributedString(string: html)
         }
+    }
+
+    func toInlineHTMLFragment() -> String {
+        guard length > 0 else { return "" }
+
+        let nsString = string as NSString
+        var html = ""
+
+        enumerateAttributes(in: NSRange(location: 0, length: length), options: []) { attrs, range, _ in
+            let raw = nsString.substring(with: range)
+            let escaped = raw
+                .replacingOccurrences(of: "&", with: "&amp;")
+                .replacingOccurrences(of: "<", with: "&lt;")
+                .replacingOccurrences(of: ">", with: "&gt;")
+                .replacingOccurrences(of: "\"", with: "&quot;")
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+                .replacingOccurrences(of: "\n", with: "<br>")
+
+            var styles: [String] = []
+
+            if let font = attrs[.font] as? UIFont {
+                let traits = font.fontDescriptor.symbolicTraits
+                if traits.contains(.traitBold) {
+                    styles.append("font-weight:700")
+                }
+                if traits.contains(.traitItalic) {
+                    styles.append("font-style:italic")
+                }
+                styles.append("font-size:\(String(format: "%.1f", font.pointSize))px")
+            }
+
+            if let color = attrs[.foregroundColor] as? UIColor,
+               let hex = color.hexRGBString {
+                styles.append("color:#\(hex)")
+            }
+
+            if styles.isEmpty {
+                html += escaped
+            } else {
+                html += "<span style=\"\(styles.joined(separator: "; "))\">\(escaped)</span>"
+            }
+        }
+
+        return html
+    }
+}
+
+private extension UIColor {
+    var hexRGBString: String? {
+        var red: CGFloat = 0
+        var green: CGFloat = 0
+        var blue: CGFloat = 0
+        var alpha: CGFloat = 0
+
+        guard getRed(&red, green: &green, blue: &blue, alpha: &alpha) else { return nil }
+        return String(
+            format: "%02X%02X%02X",
+            Int(round(red * 255)),
+            Int(round(green * 255)),
+            Int(round(blue * 255))
+        )
     }
 }

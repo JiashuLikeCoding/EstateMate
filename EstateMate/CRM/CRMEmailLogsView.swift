@@ -17,15 +17,17 @@ struct CRMEmailLogsView: View {
 
     @State private var logs: [CRMEmailLog] = []
     @State private var gmailMessages: [CRMGmailIntegrationService.ContactMessagesResponse.Item] = []
+    @State private var openHouseAutoEmails: [OpenHouseAutoEmailRecord] = []
 
     @State private var isGmailLoading = false
     @State private var gmailError: String?
-
-    @State private var isCreatePresented = false
+    @State private var hasLoadedInitialContent = false
+    @State private var isComposePresented = false
 
     private let service = CRMEmailService()
     private let crmService = CRMService()
     private let gmail = CRMGmailIntegrationService()
+    private let formService = DynamicFormService()
 
     var body: some View {
         EMScreen {
@@ -33,7 +35,7 @@ struct CRMEmailLogsView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     EMSectionHeader("来往的邮件")
 
-                    if let email = contact?.email, !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    if let email = contact?.email, !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, hasLoadedInitialContent {
                         EMCard {
                             VStack(alignment: .leading, spacing: 10) {
                                 HStack {
@@ -47,16 +49,30 @@ struct CRMEmailLogsView: View {
                                         .foregroundStyle(.red)
                                 }
 
-                                if !gmailMessages.isEmpty {
+                                if isLoading || isGmailLoading {
+                                    HStack(spacing: 10) {
+                                        ProgressView()
+                                        Text("正在加载…")
+                                            .font(.subheadline)
+                                            .foregroundStyle(EMTheme.ink2)
+                                        Spacer()
+                                    }
+                                    .padding(.vertical, 6)
+                                } else if !gmailMessages.isEmpty {
                                     ForEach(gmailMessages) { m in
                                         NavigationLink {
-                                            CRMGmailMessageDetailView(messageId: m.id, contactEmail: email)
+                                            CRMGmailMessageDetailView(messageId: m.id, contactEmail: email, contactId: contactId)
                                         } label: {
                                             VStack(alignment: .leading, spacing: 6) {
                                             HStack {
                                                 Text(m.direction == "inbound" ? "收到" : "发出")
                                                     .font(.footnote.weight(.medium))
                                                     .foregroundStyle(EMTheme.accent)
+                                                if m.direction != "inbound", let status = outboundStatus(for: m) {
+                                                    Text(status.title)
+                                                        .font(.caption.weight(.semibold))
+                                                        .foregroundStyle(status.isOpened ? .green : EMTheme.ink2)
+                                                }
                                                 Spacer()
                                                 Text(CRMGmailIntegrationService.formatMessageDate(dateHeader: m.date, internalDate: m.internalDate))
                                                     .font(.footnote)
@@ -106,11 +122,11 @@ struct CRMEmailLogsView: View {
                         }
                     }
 
-                    if isLoading {
+                    if (isLoading || isGmailLoading) && !hasLoadedInitialContent {
                         EMCard {
                             HStack(spacing: 10) {
                                 ProgressView()
-                                Text("正在加载…")
+                                Text("加载中…")
                                     .font(.subheadline)
                                     .foregroundStyle(EMTheme.ink2)
                                 Spacer()
@@ -119,51 +135,17 @@ struct CRMEmailLogsView: View {
                         }
                     }
 
-                    // 如果已经有 Gmail 往来，就不再显示“暂无邮件记录”的空态卡片，避免误导。
-                    if !isLoading, logs.isEmpty, errorMessage == nil, gmailMessages.isEmpty {
+                    if !isLoading, hasLoadedInitialContent, gmailMessages.isEmpty, errorMessage == nil, gmailError == nil {
                         EMCard {
                             VStack(alignment: .leading, spacing: 6) {
-                                Text("暂无邮件记录")
+                                Text("暂无邮件往来")
                                     .font(.headline)
                                     .foregroundStyle(EMTheme.ink)
-                                Text("你可以点右上角“新增”把沟通要点记下来")
+                                Text("当前还没有同步到这位客户的 Gmail 往来。")
                                     .font(.subheadline)
                                     .foregroundStyle(EMTheme.ink2)
                             }
                         }
-                    }
-
-                    ForEach(logs) { log in
-                        NavigationLink {
-                            CRMEmailLogEditView(mode: .edit(logId: log.id, contactId: contactId))
-                        } label: {
-                            EMCard {
-                                VStack(alignment: .leading, spacing: 8) {
-                                    HStack {
-                                        Text(log.direction.title)
-                                            .font(.footnote.weight(.medium))
-                                            .foregroundStyle(EMTheme.accent)
-                                        Spacer()
-                                        Text(log.sentAt?.formatted(date: .abbreviated, time: .shortened) ?? "—")
-                                            .font(.footnote)
-                                            .foregroundStyle(EMTheme.ink2)
-                                    }
-
-                                    Text(log.subject.isEmpty ? "（无主题）" : log.subject)
-                                        .font(.headline)
-                                        .foregroundStyle(EMTheme.ink)
-                                        .lineLimit(2)
-
-                                    if !log.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                        Text(log.body)
-                                            .font(.subheadline)
-                                            .foregroundStyle(EMTheme.ink2)
-                                            .lineLimit(3)
-                                    }
-                                }
-                            }
-                        }
-                        .buttonStyle(.plain)
                     }
 
                     Spacer(minLength: 20)
@@ -175,24 +157,40 @@ struct CRMEmailLogsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Button("新增") {
-                    isCreatePresented = true
+                if let email = contact?.email.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty {
+                    Button {
+                        isComposePresented = true
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .accessibilityLabel("写邮件")
                 }
             }
         }
-        .sheet(isPresented: $isCreatePresented) {
-            NavigationStack {
-                CRMEmailLogEditView(mode: .create(contactId: contactId))
+        .sheet(isPresented: $isComposePresented) {
+            if let email = contact?.email.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty {
+                NavigationStack {
+                    CRMGmailReplyComposeView(
+                        contactId: contactId,
+                        contactEmail: email,
+                        defaultSubject: "",
+                        threadId: nil,
+                        inReplyTo: nil,
+                        references: nil
+                    )
+                }
             }
         }
         .task {
             await reload()
             await loadGmailMessages(force: true)
+            hasLoadedInitialContent = true
         }
         .task {
             // Auto refresh loop while this view is on-screen.
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 25 * 1_000_000_000)
+                await reload()
                 await loadGmailMessages(force: false)
             }
         }
@@ -208,9 +206,12 @@ struct CRMEmailLogsView: View {
         defer { isLoading = false }
 
         do {
+            await service.reconcileDeliveryStatuses(contactId: contactId)
             contact = try await crmService.getContact(id: contactId)
             logs = try await service.listLogs(contactId: contactId)
+            await loadOpenHouseAutoEmails()
         } catch {
+            if isCancellation(error) { return }
             errorMessage = "加载失败：\(error.localizedDescription)"
         }
     }
@@ -233,11 +234,150 @@ struct CRMEmailLogsView: View {
             let res = try await gmail.contactMessages(contactEmail: email, max: 20)
             gmailMessages = res.messages
         } catch {
+            if isCancellation(error) { return }
             // 周期刷新时失败不刷屏；force 刷新才提示。
             if force {
                 gmailError = "Gmail 加载失败：\(error.localizedDescription)"
             }
         }
+    }
+
+    private func outboundStatus(for message: CRMGmailIntegrationService.ContactMessagesResponse.Item) -> (title: String, isOpened: Bool)? {
+        guard message.direction != "inbound" else { return nil }
+        if let matchedLog = matchedOutboundLog(for: message) {
+            if matchedLog.openedAt != nil {
+                return ("已读", true)
+            }
+            if matchedLog.deliveryStatus == .failed {
+                return ("发送失败", false)
+            }
+            if matchedLog.sentAt != nil {
+                return ("已发送", false)
+            }
+        }
+        if let matchedAutoEmail = matchedOpenHouseAutoEmail(for: message) {
+            if matchedAutoEmail.openedAt != nil {
+                return ("已读", true)
+            }
+            if matchedAutoEmail.status == .failed {
+                return ("发送失败", false)
+            }
+            if matchedAutoEmail.status == .sent {
+                return ("已发送", false)
+            }
+        }
+        return nil
+    }
+
+    private func matchedOutboundLog(for message: CRMGmailIntegrationService.ContactMessagesResponse.Item) -> CRMEmailLog? {
+        if let exact = logs.first(where: { log in
+            guard log.direction == .outbound else { return false }
+            return log.providerMessageId?.trimmingCharacters(in: .whitespacesAndNewlines) == message.id
+        }) {
+            return exact
+        }
+
+        let normalizedSubject = message.subject.trimmingCharacters(in: .whitespacesAndNewlines)
+        let messageDate = gmailMessageDate(for: message)
+
+        let candidates = logs.filter { log in
+            guard log.direction == .outbound else { return false }
+            return log.subject.trimmingCharacters(in: .whitespacesAndNewlines) == normalizedSubject
+        }
+
+        guard !candidates.isEmpty else { return nil }
+        guard let messageDate else {
+            return candidates.first
+        }
+
+        return candidates.min { lhs, rhs in
+            let lhsDate = lhs.sentAt ?? lhs.createdAt ?? .distantPast
+            let rhsDate = rhs.sentAt ?? rhs.createdAt ?? .distantPast
+            let lhsDistance = abs(lhsDate.timeIntervalSince(messageDate))
+            let rhsDistance = abs(rhsDate.timeIntervalSince(messageDate))
+            return lhsDistance < rhsDistance
+        }
+    }
+
+    private func matchedOpenHouseAutoEmail(for message: CRMGmailIntegrationService.ContactMessagesResponse.Item) -> OpenHouseAutoEmailRecord? {
+        if let exact = openHouseAutoEmails.first(where: { row in
+            row.providerMessageId?.trimmingCharacters(in: .whitespacesAndNewlines) == message.id
+        }) {
+            return exact
+        }
+
+        let normalizedSubject = message.subject.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedTo = normalizedEmail(message.to)
+        let messageDate = gmailMessageDate(for: message)
+
+        let candidates = openHouseAutoEmails.filter { row in
+            let sameSubject = row.subject.trimmingCharacters(in: .whitespacesAndNewlines) == normalizedSubject
+            let sameRecipient = normalizedTo.isEmpty || normalizedEmail(row.toEmail) == normalizedTo
+            return sameSubject && sameRecipient
+        }
+
+        guard !candidates.isEmpty else { return nil }
+        guard let messageDate else {
+            return candidates.first
+        }
+
+        return candidates.min { lhs, rhs in
+            let lhsDate = lhs.sentAt ?? lhs.createdAt ?? .distantPast
+            let rhsDate = rhs.sentAt ?? rhs.createdAt ?? .distantPast
+            let lhsDistance = abs(lhsDate.timeIntervalSince(messageDate))
+            let rhsDistance = abs(rhsDate.timeIntervalSince(messageDate))
+            return lhsDistance < rhsDistance
+        }
+    }
+
+    private func loadOpenHouseAutoEmails() async {
+        do {
+            let submissions = try await formService.listSubmissions(contactId: contactId)
+            let submissionIds = submissions.map(\.id)
+            await formService.reconcileAutoEmailDeliveryStatuses(submissionIds: submissionIds)
+            openHouseAutoEmails = try await formService.listAutoEmailStatuses(submissionIds: submissionIds)
+        } catch {
+            if isCancellation(error) { return }
+            print("[CRMEmailLogs] load openhouse auto emails failed: \(error)")
+            openHouseAutoEmails = []
+        }
+    }
+
+    private func normalizedEmail(_ raw: String?) -> String {
+        guard let raw else { return "" }
+        let firstRecipient = raw
+            .split(separator: ",")
+            .first
+            .map(String.init)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? raw
+        if let start = firstRecipient.lastIndex(of: "<"),
+           let end = firstRecipient.lastIndex(of: ">"),
+           start < end {
+            return firstRecipient[firstRecipient.index(after: start)..<end]
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+        }
+        return firstRecipient
+            .replacingOccurrences(of: "\"", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+    }
+
+    private func gmailMessageDate(for message: CRMGmailIntegrationService.ContactMessagesResponse.Item) -> Date? {
+        guard let internalDate = message.internalDate, let milliseconds = Double(internalDate) else {
+            return nil
+        }
+        return Date(timeIntervalSince1970: milliseconds / 1000.0)
+    }
+
+    private func isCancellation(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain, nsError.code == NSUserCancelledError {
+            return true
+        }
+        let message = error.localizedDescription.lowercased()
+        return message.contains("cancellationerror") || message.contains("cancelled")
     }
 }
 

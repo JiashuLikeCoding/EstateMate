@@ -14,6 +14,7 @@ create table if not exists public.openhouse_auto_emails (
   provider_message_id text,
   error_message text,
   sent_at timestamptz,
+  opened_at timestamptz,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
@@ -29,6 +30,8 @@ create index if not exists openhouse_auto_emails_submission_id_idx
 
 create index if not exists openhouse_auto_emails_sent_at_idx
   on public.openhouse_auto_emails(sent_at desc);
+create index if not exists openhouse_auto_emails_opened_at_idx
+  on public.openhouse_auto_emails(opened_at desc);
 
 -- updated_at trigger (reuse existing helper if present)
 create or replace function public.set_updated_at_timestamp()

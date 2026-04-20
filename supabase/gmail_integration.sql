@@ -5,6 +5,7 @@
 create table if not exists public.gmail_connections (
   user_id uuid primary key references auth.users(id) on delete cascade,
   email text,
+  display_name text,
   refresh_token text not null,
   scope text,
   created_at timestamptz not null default now(),

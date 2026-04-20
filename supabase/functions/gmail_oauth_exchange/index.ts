@@ -56,15 +56,20 @@ async function googleTokenExchange(body: ExchangeBody) {
   };
 }
 
-async function fetchUserEmail(accessToken: string): Promise<string | null> {
+async function fetchUserProfile(accessToken: string): Promise<{ email: string | null; name: string | null }> {
   const res = await fetch("https://www.googleapis.com/oauth2/v2/userinfo", {
     headers: {
       Authorization: `Bearer ${accessToken}`,
     },
   });
-  if (!res.ok) return null;
+  if (!res.ok) {
+    return { email: null, name: null };
+  }
   const json = await res.json();
-  return (json?.email as string) ?? null;
+  return {
+    email: typeof json?.email === "string" ? json.email : null,
+    name: typeof json?.name === "string" ? json.name : null,
+  };
 }
 
 Deno.serve(async (req) => {
@@ -104,7 +109,9 @@ Deno.serve(async (req) => {
       );
     }
 
-    const email = (await fetchUserEmail(token.access_token)) ?? user!.email ?? null;
+    const profile = await fetchUserProfile(token.access_token);
+    const email = profile.email ?? user!.email ?? null;
+    const displayName = profile.name ?? null;
 
     const admin = supabaseServiceClient();
     const { error: upsertErr } = await admin
@@ -112,6 +119,7 @@ Deno.serve(async (req) => {
       .upsert({
         user_id: user!.id,
         email,
+        display_name: displayName,
         refresh_token: token.refresh_token,
         scope: token.scope ?? null,
       });
@@ -124,7 +132,7 @@ Deno.serve(async (req) => {
     }
 
     return new Response(
-      JSON.stringify({ connected: true, email }),
+      JSON.stringify({ connected: true, email, displayName }),
       { headers: { "content-type": "application/json" } },
     );
   } catch (e) {

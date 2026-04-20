@@ -26,7 +26,7 @@ final class EmailTemplateSettingsService {
     func upsertSettings(_ upsert: EmailTemplateSettingsUpsert) async throws -> EmailTemplateSettingsRecord {
         try await client
             .from("email_template_settings")
-            .upsert(upsert)
+            .upsert(upsert, onConflict: "created_by,workspace")
             .select()
             .single()
             .execute()

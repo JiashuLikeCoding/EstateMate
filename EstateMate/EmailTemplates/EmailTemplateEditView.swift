@@ -64,7 +64,8 @@ struct EmailTemplateEditView: View {
     @State private var workspace: EstateMateWorkspaceKind
 
     @State private var name: String = ""
-    @State private var fromName: String = ""
+    @State private var workspaceMailSettings: EmailTemplateSettingsRecord?
+    @State private var gmailDisplayName: String?
     @State private var subject: String = ""
     @State private var subjectSelection: NSRange = NSRange(location: 0, length: 0)
     @State private var isSubjectFocused: Bool = false
@@ -87,7 +88,6 @@ struct EmailTemplateEditView: View {
     private struct Snapshot: Equatable {
         var workspace: EstateMateWorkspaceKind
         var name: String
-        var fromName: String
         var subject: String
         var bodyPlain: String
         var variables: [EmailTemplateVariable]
@@ -131,7 +131,9 @@ struct EmailTemplateEditView: View {
                     EMCard {
                         EMTextField(title: "名称", text: $name, prompt: "例如：Open House的模版")
 
-                        EMTextField(title: "发件人显示名", text: $fromName, prompt: "你的姓名（用于在对方邮箱显示）")
+                        Text("发件人姓名和签名会自动使用邮箱绑定里的默认设置。")
+                            .font(.footnote)
+                            .foregroundStyle(EMTheme.ink2)
 
                         Text("主题")
                                 .font(.footnote.weight(.medium))
@@ -479,9 +481,11 @@ struct EmailTemplateEditView: View {
     private func loadIfNeeded() async {
         guard let id = mode.templateId else {
             // Create mode: do not auto-fill any content.
-            // (Jason request) User must explicitly enter: name, from name, subject, body.
+            // (Jason request) User must explicitly enter: name, subject, body.
             variables = []
             attachments = []
+            workspaceMailSettings = await loadEffectiveMailSettings(for: workspace)
+            gmailDisplayName = normalizedSenderDisplayName((try? await gmailService.status())?.displayName)
             initialSnapshot = currentSnapshot
             return
         }
@@ -513,10 +517,10 @@ struct EmailTemplateEditView: View {
                 variables = t.variables
                 // Attachments are no longer managed on templates.
                 attachments = []
-                fromName = (t.fromName ?? "")
-
-                initialSnapshot = currentSnapshot
             }
+            workspaceMailSettings = await loadEffectiveMailSettings(for: workspace)
+            gmailDisplayName = normalizedSenderDisplayName((try? await gmailService.status())?.displayName)
+            initialSnapshot = currentSnapshot
         } catch {
             errorMessage = "加载失败：\(error.localizedDescription)"
         }
@@ -528,17 +532,15 @@ struct EmailTemplateEditView: View {
         // Requirement: on create, user must fill all core fields before Save is enabled.
         // For edit, we keep the same rule to avoid accidentally saving an empty template.
         let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let f = fromName.trimmingCharacters(in: .whitespacesAndNewlines)
         let s = subject.trimmingCharacters(in: .whitespacesAndNewlines)
         let b = bodyAttributed.string.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !n.isEmpty && !f.isEmpty && !s.isEmpty && !b.isEmpty
+        return !n.isEmpty && !s.isEmpty && !b.isEmpty
     }
 
     private var currentSnapshot: Snapshot {
         Snapshot(
             workspace: workspace,
             name: name.trimmingCharacters(in: .whitespacesAndNewlines),
-            fromName: fromName.trimmingCharacters(in: .whitespacesAndNewlines),
             subject: subject.trimmingCharacters(in: .whitespacesAndNewlines),
             bodyPlain: bodyAttributed.string.trimmingCharacters(in: .whitespacesAndNewlines),
             variables: variables,
@@ -1021,7 +1023,7 @@ struct EmailTemplateEditView: View {
     private func wrapEmailHTML(_ inner: String) -> String {
         // Deep green for template variable tokens + link color.
         let varColor = "#0B5A2A"
-        return "<!doctype html><html><head><meta charset=\"utf-8\" /><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" /><style>body{font-family:-apple-system,BlinkMacSystemFont,Helvetica,Arial,sans-serif;color:#222;line-height:1.55;margin:0;padding:0;}p{margin:0 0 10px 0;}a{color:\(varColor);text-decoration:underline;word-break:break-word;}span.em-var{color:\(varColor);font-weight:700;}b,strong{font-weight:700;}</style></head><body>\(inner)</body></html>"
+        return "<!doctype html><html><head><meta charset=\"utf-8\" /><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" /><style>body{font-family:-apple-system,BlinkMacSystemFont,Helvetica,Arial,sans-serif;font-size:16px;line-height:1.5;color:#111;margin:0;padding:0;} .wrap{padding:16px;} p{margin:0 0 10px 0;}a{color:\(varColor);text-decoration:underline;word-break:break-word;}span.em-var{color:\(varColor);font-weight:700;}b,strong{font-weight:700;}</style></head><body><div class=\"wrap\">\(inner)</div></body></html>"
     }
 
     private func extractBodyInnerHTML(_ fullHTML: String) -> String {
@@ -1046,42 +1048,94 @@ struct EmailTemplateEditView: View {
 
     private func buildFinalPreviewHTML() -> String {
         let plain = bodyAttributed.string.trimmingCharacters(in: .whitespacesAndNewlines)
-        if plain.isEmpty { return wrapEmailHTML("<p>（无正文）</p>") }
+        if plain.isEmpty {
+            let inner = appendFooterHTML(to: "<p>（无正文）</p>")
+            return wrapEmailHTML(inner)
+        }
 
         // Prefer the original HTML source (if unedited) so tags like <b> keep working.
         if let src = bodyHTMLSourceIfUnedited, !src.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let styled = highlightTemplateVariablesInHTML(src)
-            return wrapEmailHTML(styled)
+            return wrapEmailHTML(appendFooterHTML(to: styled))
         }
 
         if let inner = bodyInnerHTMLFromAttributed() {
             let styled = highlightTemplateVariablesInHTML(inner)
-            return wrapEmailHTML(styled)
+            return wrapEmailHTML(appendFooterHTML(to: styled))
         }
 
         // Fallback (should be rare)
-        return wrapEmailHTML(highlightTemplateVariablesInHTML(plainTextToHTML(plain)))
+        return wrapEmailHTML(appendFooterHTML(to: highlightTemplateVariablesInHTML(plainTextToHTML(plain))))
     }
 
     /// Build the final email HTML for sending, with variables rendered (no preview highlighting).
     private func buildFinalEmailHTMLForSend(overrides: [String: String]) -> String {
         let plain = bodyAttributed.string.trimmingCharacters(in: .whitespacesAndNewlines)
-        if plain.isEmpty { return wrapEmailHTML("<p>（无正文）</p>") }
+        if plain.isEmpty {
+            return wrapEmailHTML(appendFooterHTML(to: "<p>（无正文）</p>"))
+        }
 
         // Prefer the original HTML source (if unedited) so tags like <b> keep working.
         if let src = bodyHTMLSourceIfUnedited, !src.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let rendered = EmailTemplateRenderer.render(src, variables: variables, overrides: overrides)
-            return wrapEmailHTML(rendered)
+            return wrapEmailHTML(appendFooterHTML(to: rendered))
         }
 
         if let inner = bodyInnerHTMLFromAttributed() {
             let rendered = EmailTemplateRenderer.render(inner, variables: variables, overrides: overrides)
-            return wrapEmailHTML(rendered)
+            return wrapEmailHTML(appendFooterHTML(to: rendered))
         }
 
         // Fallback
         let rendered = EmailTemplateRenderer.render(plainTextToHTML(plain), variables: variables, overrides: overrides)
-        return wrapEmailHTML(rendered)
+        return wrapEmailHTML(appendFooterHTML(to: rendered))
+    }
+
+    private var effectiveSenderDisplayName: String? {
+        normalizedSenderDisplayName(workspaceMailSettings?.fromName)
+            ?? normalizedSenderDisplayName(gmailDisplayName)
+    }
+
+    private var normalizedFooterText: String? {
+        let trimmed = workspaceMailSettings?.footerText.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private var normalizedFooterHTML: String? {
+        let trimmed = workspaceMailSettings?.footerHTML.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private func appendFooterHTML(to inner: String) -> String {
+        let body = inner.trimmingCharacters(in: .whitespacesAndNewlines)
+        let footer = normalizedFooterHTML ?? normalizedFooterText.map(plainTextToHTML) ?? ""
+        if body.isEmpty { return footer }
+        if footer.isEmpty { return body }
+        return body + "<br><br>" + footer
+    }
+
+    private func normalizedSenderDisplayName(_ raw: String?) -> String? {
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.caseInsensitiveCompare("EstateMate") == .orderedSame {
+            return nil
+        }
+        return trimmed
+    }
+
+    private func loadEffectiveMailSettings(for workspace: EstateMateWorkspaceKind) async -> EmailTemplateSettingsRecord? {
+        let settingsService = EmailTemplateSettingsService()
+        if let direct = try? await settingsService.getSettings(workspace: workspace) {
+            let hasSender = normalizedSenderDisplayName(direct.fromName) != nil
+            let hasFooterHTML = !direct.footerHTML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let hasFooterText = !direct.footerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if hasSender || hasFooterHTML || hasFooterText || workspace == .crm {
+                return direct
+            }
+        }
+
+        guard workspace != .crm else { return nil }
+        return try? await settingsService.getSettings(workspace: .crm)
     }
 
     private func sendTestEmail() async {
@@ -1103,7 +1157,12 @@ struct EmailTemplateEditView: View {
             let subjRendered = EmailTemplateRenderer.render(subjRaw, variables: variables, overrides: testVariableOverrides)
 
             let plainRaw = bodyAttributed.string.trimmingCharacters(in: .whitespacesAndNewlines)
-            let plainRendered = EmailTemplateRenderer.render(plainRaw, variables: variables, overrides: testVariableOverrides)
+            let plainRenderedBase = EmailTemplateRenderer.render(plainRaw, variables: variables, overrides: testVariableOverrides)
+            let plainRendered: String = {
+                guard let footer = normalizedFooterText else { return plainRenderedBase }
+                let trimmed = plainRenderedBase.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? footer : trimmed + "\n\n" + footer
+            }()
 
             let html = plainRaw.isEmpty ? nil : buildFinalEmailHTMLForSend(overrides: testVariableOverrides)
 
@@ -1112,7 +1171,7 @@ struct EmailTemplateEditView: View {
                 subject: subjRendered.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "(无主题)" : subjRendered,
                 text: plainRendered.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "(无正文)" : plainRendered,
                 html: html,
-                fromName: fromName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : fromName.trimmingCharacters(in: .whitespacesAndNewlines),
+                fromName: effectiveSenderDisplayName,
                 attachments: [],
                 workspace: workspace
             )
@@ -1146,7 +1205,7 @@ struct EmailTemplateEditView: View {
                         body: bodyHTML,
                         variables: variables,
                         attachments: [],
-                        fromName: fromName.trimmingCharacters(in: .whitespacesAndNewlines),
+                        fromName: "",
                         isArchived: nil
                     )
                 )
@@ -1166,7 +1225,7 @@ struct EmailTemplateEditView: View {
                         body: bodyHTML,
                         variables: variables,
                         attachments: [],
-                        fromName: fromName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        fromName: nil
                     )
                 )
 

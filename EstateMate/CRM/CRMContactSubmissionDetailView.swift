@@ -11,6 +11,8 @@ import Supabase
 /// Submission detail screen for a CRM contact.
 /// Renders the submission using the original form schema (submission.formId ?? event.formId).
 struct CRMContactSubmissionDetailView: View {
+    @Environment(\.scenePhase) private var scenePhase
+
     let contactId: UUID
     let submission: SubmissionV2
 
@@ -18,6 +20,7 @@ struct CRMContactSubmissionDetailView: View {
 
     @State private var event: OpenHouseEventV2?
     @State private var form: FormRecord?
+    @State private var autoEmail: OpenHouseAutoEmailRecord?
 
     @State private var isLoading = false
     @State private var errorMessage: String?
@@ -75,6 +78,48 @@ struct CRMContactSubmissionDetailView: View {
                         }
                     }
 
+                    if let autoEmail {
+                        EMCard {
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text("自动邮件状态")
+                                    .font(.headline)
+                                    .foregroundStyle(EMTheme.ink)
+
+                                HStack(spacing: 8) {
+                                    Text(autoEmailStatusText(autoEmail))
+                                        .font(.footnote.weight(.semibold))
+                                        .foregroundStyle(autoEmailStatusColor(autoEmail))
+                                    if let sentAt = autoEmail.sentAt {
+                                        Text(sentAt.formatted(date: .abbreviated, time: .shortened))
+                                            .font(.footnote)
+                                            .foregroundStyle(EMTheme.ink2)
+                                    }
+                                }
+
+                                Text("收件人：\(autoEmail.toEmail)")
+                                    .font(.footnote)
+                                    .foregroundStyle(EMTheme.ink2)
+
+                                if let openedAt = autoEmail.openedAt {
+                                    Text("已读时间：\(openedAt.formatted(date: .abbreviated, time: .shortened))")
+                                        .font(.footnote)
+                                        .foregroundStyle(.green)
+                                }
+
+                                let errorText = autoEmail.errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                                if autoEmail.status == .failed && !errorText.isEmpty {
+                                    Text(errorText)
+                                        .font(.footnote)
+                                        .foregroundStyle(.red)
+                                } else if autoEmail.status == .sent && autoEmail.openedAt == nil {
+                                    Text("当前显示已发送；如果后续收到退信，这里会自动回填为发送失败。")
+                                        .font(.footnote)
+                                        .foregroundStyle(EMTheme.ink2)
+                                }
+                            }
+                        }
+                    }
+
                     Spacer(minLength: 20)
                 }
                 .padding(EMTheme.padding)
@@ -83,6 +128,16 @@ struct CRMContactSubmissionDetailView: View {
         .navigationTitle("提交")
         .navigationBarTitleDisplayMode(.inline)
         .task { await load() }
+        .task {
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 20 * 1_000_000_000)
+                await refreshAutoEmailStatus()
+            }
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            guard newPhase == .active else { return }
+            Task { await refreshAutoEmailStatus() }
+        }
         .refreshable { await load() }
     }
 
@@ -112,11 +167,17 @@ struct CRMContactSubmissionDetailView: View {
 
             let formId = submission.formId ?? e.formId
             form = try await service.getForm(id: formId)
+            await refreshAutoEmailStatus()
 
             errorMessage = nil
         } catch {
             errorMessage = "加载失败：\(error.localizedDescription)"
         }
+    }
+
+    private func refreshAutoEmailStatus() async {
+        await service.reconcileAutoEmailDeliveryStatuses(submissionIds: [submission.id])
+        autoEmail = try? await service.getAutoEmailStatus(submissionId: submission.id)
     }
 
     private func displayPairs() -> [(String, String)] {
@@ -168,5 +229,23 @@ struct CRMContactSubmissionDetailView: View {
         }
 
         return out
+    }
+
+    private func autoEmailStatusText(_ record: OpenHouseAutoEmailRecord) -> String {
+        if record.openedAt != nil { return "已读" }
+        switch record.status {
+        case .failed: return "发送失败"
+        case .sent: return "已发送"
+        case .sending: return "发送中"
+        }
+    }
+
+    private func autoEmailStatusColor(_ record: OpenHouseAutoEmailRecord) -> Color {
+        if record.openedAt != nil { return .green }
+        switch record.status {
+        case .failed: return .red
+        case .sent: return EMTheme.ink2
+        case .sending: return EMTheme.accent
+        }
     }
 }

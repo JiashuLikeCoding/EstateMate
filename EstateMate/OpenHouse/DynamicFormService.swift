@@ -14,6 +14,69 @@ final class DynamicFormService {
     private let client = SupabaseClientProvider.client
 
     private struct EmptyResponse: Decodable {}
+    
+    private struct ReconcileDeliveryResponse: Decodable {
+        let ok: Bool
+        let scanned: Int?
+        let updated: Int?
+    }
+
+    private func invokeFunctionWithTimeout<T: Decodable>(
+        _ name: String,
+        body: some Encodable,
+        timeoutSeconds: UInt64 = 12
+    ) async throws -> T {
+        func invokeOnce(accessToken: String) async throws -> T {
+            client.functions.setAuth(token: accessToken)
+
+            let headers = [
+                "apikey": SupabaseClientProvider.anonKey,
+                "x-api-key": SupabaseClientProvider.anonKey
+            ]
+
+            return try await withThrowingTaskGroup(of: T.self) { group in
+                group.addTask {
+                    try await self.client.functions.invoke(name, options: .init(headers: headers, body: body))
+                }
+                group.addTask {
+                    try await Task.sleep(nanoseconds: timeoutSeconds * 1_000_000_000)
+                    throw EMError.message("请求超时（Supabase Function：\(name)）。")
+                }
+
+                do {
+                    let first = try await group.next()!
+                    group.cancelAll()
+                    return first
+                } catch {
+                    group.cancelAll()
+                    throw error
+                }
+            }
+        }
+
+        do {
+            let session = try await client.auth.session
+            return try await invokeOnce(accessToken: session.accessToken)
+        } catch {
+            if let e = error as? FunctionsError {
+                switch e {
+                case let .httpError(code, data):
+                    if code == 401 {
+                        _ = try await client.auth.refreshSession()
+                        let session = try await client.auth.session
+                        return try await invokeOnce(accessToken: session.accessToken)
+                    }
+                    let serverBody = String(data: data, encoding: .utf8) ?? ""
+                    if !serverBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        throw EMError.message(serverBody)
+                    }
+                default:
+                    break
+                }
+            }
+            throw error
+        }
+    }
 
 
     // (conflict resolved)
@@ -975,7 +1038,7 @@ final class DynamicFormService {
         }
 
         // Keep it minimal; Gmail will wrap naturally.
-        return "<div style=\"font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.6;color:#111;\">\n\(htmlParas.joined(separator: "\n"))\n</div>"
+        return "<div style=\"font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Helvetica,Arial,sans-serif;font-size:16px;line-height:1.6;color:#111;\">\n\(htmlParas.joined(separator: "\n"))\n</div>"
     }
 
     /// Preserve user-authored newlines when the body is already HTML.
@@ -997,6 +1060,30 @@ final class DynamicFormService {
 
         let withBreaks = normalized.replacingOccurrences(of: "\n", with: "<br>\n")
         return "<div>\(withBreaks)</div>"
+    }
+
+    private func normalizedSenderDisplayName(_ raw: String?) -> String? {
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.caseInsensitiveCompare("EstateMate") == .orderedSame {
+            return nil
+        }
+        return trimmed
+    }
+
+    private func loadEffectiveMailSettings(for workspace: EstateMateWorkspaceKind) async -> EmailTemplateSettingsRecord? {
+        let settingsService = EmailTemplateSettingsService()
+        if let direct = try? await settingsService.getSettings(workspace: workspace) {
+            let hasSender = normalizedSenderDisplayName(direct.fromName) != nil
+            let hasFooterHTML = !direct.footerHTML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let hasFooterText = !direct.footerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if hasSender || hasFooterHTML || hasFooterText || workspace == .crm {
+                return direct
+            }
+        }
+
+        guard workspace != .crm else { return nil }
+        return try? await settingsService.getSettings(workspace: .crm)
     }
 
     private func bestEffortSendAutoEmailGmail(
@@ -1155,8 +1242,10 @@ final class DynamicFormService {
             // Body can be either plain text or HTML.
             var bodyRaw = EmailTemplateRenderer.render(template.body, variables: template.variables, overrides: overrides)
 
+            let mailSettings = await loadEffectiveMailSettings(for: .openhouse)
+
             // Append unified footer (OpenHouse workspace only).
-            if let settings = try? await EmailTemplateSettingsService().getSettings(workspace: .openhouse) {
+            if let settings = mailSettings {
                 if !settings.footerHTML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     bodyRaw += "\n\n" + settings.footerHTML
                 } else if !settings.footerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1227,7 +1316,7 @@ final class DynamicFormService {
                         html: bodyHTML,
                         submissionId: submissionId.uuidString,
                         workspace: "openhouse",
-                        fromName: (template.fromName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : (template.fromName ?? ""),
+                        fromName: normalizedSenderDisplayName(mailSettings?.fromName),
                         attachments: (event.autoEmailAttachments ?? []).map { a in
                             Attachment(
                                 storagePath: a.storagePath,
@@ -1263,6 +1352,56 @@ final class DynamicFormService {
             .order("created_at", ascending: false)
             .execute()
             .value
+    }
+
+    func getAutoEmailStatus(submissionId: UUID) async throws -> OpenHouseAutoEmailRecord? {
+        let rows: [OpenHouseAutoEmailRecord] = try await client
+            .from("openhouse_auto_emails")
+            .select()
+            .eq("submission_id", value: submissionId.uuidString)
+            .order("created_at", ascending: false)
+            .limit(1)
+            .execute()
+            .value
+        return rows.first
+    }
+
+    func listAutoEmailStatuses(submissionIds: [UUID]) async throws -> [OpenHouseAutoEmailRecord] {
+        let ids = Array(Set(submissionIds))
+        guard !ids.isEmpty else { return [] }
+
+        var rows: [OpenHouseAutoEmailRecord] = []
+        rows.reserveCapacity(ids.count)
+
+        for submissionId in ids {
+            if let row = try await getAutoEmailStatus(submissionId: submissionId) {
+                rows.append(row)
+            }
+        }
+
+        return rows.sorted { lhs, rhs in
+            let lhsDate = lhs.sentAt ?? lhs.createdAt ?? .distantPast
+            let rhsDate = rhs.sentAt ?? rhs.createdAt ?? .distantPast
+            return lhsDate > rhsDate
+        }
+    }
+
+    func reconcileAutoEmailDeliveryStatuses(submissionIds: [UUID]) async {
+        let ids = Array(Set(submissionIds))
+        guard !ids.isEmpty else { return }
+
+        struct Body: Encodable {
+            let submissionIds: [String]
+        }
+
+        do {
+            _ = try await invokeFunctionWithTimeout(
+                "openhouse_email_reconcile_delivery",
+                body: Body(submissionIds: ids.map(\.uuidString))
+            ) as ReconcileDeliveryResponse
+        } catch {
+            print("[OpenHouseEmail] reconcile delivery failed: \(error)")
+        }
     }
 
     // QR/public-web-form link removed.

@@ -170,11 +170,33 @@ struct CRMEmailLogEditView: View {
         do {
             switch mode {
             case let .create(contactId):
-                _ = try await service.createLog(CRMEmailLogInsert(contactId: contactId, direction: direction, subject: s, body: b, sentAt: at))
+                _ = try await service.createLog(
+                    CRMEmailLogInsert(
+                        contactId: contactId,
+                        direction: direction,
+                        subject: s,
+                        body: b,
+                        deliveryStatus: nil,
+                        errorMessage: nil,
+                        sentAt: at
+                    )
+                )
                 dismiss()
 
             case let .edit(logId, _):
-                _ = try await service.updateLog(id: logId, patch: CRMEmailLogUpdate(direction: direction, subject: s, body: b, sentAt: at))
+                _ = try await service.updateLog(
+                    id: logId,
+                    patch: CRMEmailLogUpdate(
+                        direction: direction,
+                        subject: s,
+                        body: b,
+                        deliveryStatus: nil,
+                        errorMessage: nil,
+                        providerMessageId: nil,
+                        sentAt: at,
+                        openedAt: nil
+                    )
+                )
                 dismiss()
             }
         } catch {

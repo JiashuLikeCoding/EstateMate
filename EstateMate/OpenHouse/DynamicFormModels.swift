@@ -536,6 +536,48 @@ struct SubmissionUpdateV2: Encodable {
     }
 }
 
+enum OpenHouseAutoEmailStatus: String, Codable, Hashable {
+    case sending
+    case sent
+    case failed
+}
+
+struct OpenHouseAutoEmailRecord: Codable, Identifiable, Hashable {
+    let id: UUID
+    let submissionId: UUID
+    let provider: String
+    let status: OpenHouseAutoEmailStatus
+    let toEmail: String
+    let fromEmail: String?
+    let subject: String
+    let bodyText: String
+    let bodyHTML: String?
+    let providerMessageId: String?
+    let errorMessage: String?
+    let sentAt: Date?
+    let openedAt: Date?
+    let createdAt: Date?
+    let updatedAt: Date?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case submissionId = "submission_id"
+        case provider
+        case status
+        case toEmail = "to_email"
+        case fromEmail = "from_email"
+        case subject
+        case bodyText = "body_text"
+        case bodyHTML = "body_html"
+        case providerMessageId = "provider_message_id"
+        case errorMessage = "error_message"
+        case sentAt = "sent_at"
+        case openedAt = "opened_at"
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
+    }
+}
+
 struct OpenHouseTag: Codable, Identifiable, Hashable {
     let id: UUID
     let ownerId: UUID?

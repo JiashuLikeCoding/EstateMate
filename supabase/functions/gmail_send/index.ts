@@ -19,7 +19,16 @@ type SendBody = {
   threadId?: string;
   inReplyTo?: string;
   references?: string;
+  trackingLogId?: string;
 };
+
+function escapeHtml(input: string): string {
+  return input
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
 
 function base64UrlEncode(input: string): string {
   // btoa expects binary string; Gmail raw expects base64url of the RFC822 message bytes.
@@ -209,6 +218,56 @@ function envRequired(name: string): string {
   return v;
 }
 
+function trackingPixelUrl(logId: string): string {
+  const baseUrl = envRequired("SUPABASE_URL").replace(/\/+$/, "");
+  return `${baseUrl}/functions/v1/crm_email_open_track?log_id=${encodeURIComponent(logId)}`;
+}
+
+function openHouseTrackingPixelUrl(submissionId: string): string {
+  const baseUrl = envRequired("SUPABASE_URL").replace(/\/+$/, "");
+  return `${baseUrl}/functions/v1/openhouse_email_open_track?submission_id=${encodeURIComponent(submissionId)}`;
+}
+
+function ensureHtmlBody(text: string, html: string | null | undefined): string {
+  const trimmed = (html ?? "").trim();
+  if (trimmed) return trimmed;
+  const textHtml = escapeHtml(text)
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .replace(/\n/g, "<br>");
+  return `<div>${textHtml}</div>`;
+}
+
+function appendTrackingPixel(html: string, logId: string): string {
+  const pixel = `<img src="${trackingPixelUrl(logId)}" width="1" height="1" alt="" style="display:block;width:1px;height:1px;border:0;opacity:0;" />`;
+  if (/<\/body>/i.test(html)) {
+    return html.replace(/<\/body>/i, `${pixel}</body>`);
+  }
+  return `${html}${pixel}`;
+}
+
+function appendOpenHouseTrackingPixel(html: string, submissionId: string): string {
+  const pixel = `<img src="${openHouseTrackingPixelUrl(submissionId)}" width="1" height="1" alt="" style="display:block;width:1px;height:1px;border:0;opacity:0;" />`;
+  if (/<\/body>/i.test(html)) {
+    return html.replace(/<\/body>/i, `${pixel}</body>`);
+  }
+  return `${html}${pixel}`;
+}
+
+function normalizeSenderName(value: string | null | undefined): string | null {
+  const trimmed = (value ?? "").trim();
+  if (!trimmed) return null;
+  if (trimmed.toLowerCase() === "estatemate") return null;
+  return trimmed;
+}
+
+function fallbackSenderNameFromEmail(email: string | null | undefined): string | null {
+  const trimmed = (email ?? "").trim();
+  if (!trimmed.includes("@")) return null;
+  const localPart = trimmed.split("@")[0]?.trim() ?? "";
+  return localPart || null;
+}
+
 function googleClientConfig() {
   // Prefer new generic names; fall back to legacy WEB_* secrets.
   const clientId = envOptional("GOOGLE_OAUTH_CLIENT_ID") ?? envRequired("GOOGLE_OAUTH_WEB_CLIENT_ID");
@@ -245,6 +304,22 @@ async function googleRefreshAccessToken(refreshToken: string) {
   };
 }
 
+async function fetchGoogleUserProfile(accessToken: string): Promise<{ email: string | null; name: string | null }> {
+  const res = await fetch("https://www.googleapis.com/oauth2/v2/userinfo", {
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+    },
+  });
+  if (!res.ok) {
+    return { email: null, name: null };
+  }
+  const json = await res.json();
+  return {
+    email: typeof json?.email === "string" ? json.email : null,
+    name: typeof json?.name === "string" ? json.name : null,
+  };
+}
+
 Deno.serve(async (req) => {
   try {
     if (req.method !== "POST") {
@@ -265,6 +340,7 @@ Deno.serve(async (req) => {
     const threadId = (body.threadId ?? "").trim();
     const inReplyTo = (body.inReplyTo ?? "").trim();
     const references = (body.references ?? "").trim();
+    const trackingLogId = (body.trackingLogId ?? "").trim();
     const text = (body.text ?? "").toString();
     const html = body.html?.toString();
     const fromName = (body.fromName ?? "").toString().trim();
@@ -331,7 +407,7 @@ Deno.serve(async (req) => {
     // 2) Load refresh_token.
     const { data: conn, error: connErr } = await admin
       .from("gmail_connections")
-      .select("email,refresh_token")
+      .select("email,display_name,refresh_token")
       .eq("user_id", userId)
       .maybeSingle();
 
@@ -351,8 +427,22 @@ Deno.serve(async (req) => {
 
     // 3) Refresh access token.
     const token = await googleRefreshAccessToken(conn.refresh_token);
+    const profile = await fetchGoogleUserProfile(token.access_token);
+    const profileDisplayName = normalizeSenderName(profile.name);
+    const storedDisplayName = normalizeSenderName((conn as { display_name?: string | null })?.display_name);
+    const refreshedEmail = profile.email ?? conn.email ?? null;
 
-    const fromEmail = conn.email || user!.email || "me";
+    if ((profile.email && profile.email !== conn.email) || profileDisplayName !== storedDisplayName) {
+      await admin
+        .from("gmail_connections")
+        .update({
+          email: refreshedEmail,
+          display_name: profileDisplayName ?? storedDisplayName,
+        })
+        .eq("user_id", userId);
+    }
+
+    const fromEmail = refreshedEmail || user!.email || "me";
 
     // Gmail inbox list shows the sender display name (if present). If we only send the raw email,
     // Gmail iOS will show something like "4524...@gmail.com" as the sender.
@@ -364,13 +454,16 @@ Deno.serve(async (req) => {
       .eq("workspace", workspace)
       .maybeSingle();
 
-    const displayName = fromName
-      || (settings?.from_name as string | undefined)?.trim()
-      || envOptional("GMAIL_FROM_NAME")
+    const displayName = normalizeSenderName(fromName)
+      || normalizeSenderName((settings?.from_name as string | undefined))
+      || profileDisplayName
+      || storedDisplayName
+      || normalizeSenderName(envOptional("GMAIL_FROM_NAME"))
+      || fallbackSenderNameFromEmail(fromEmail)
       || "EstateMate";
 
-    const fromHeader = conn.email
-      ? `${displayName} <${conn.email}>`
+    const fromHeader = fromEmail
+      ? `${displayName} <${fromEmail}>`
       : (user!.email ?? "me");
 
     const replyTo = user!.email ?? null;
@@ -422,12 +515,22 @@ Deno.serve(async (req) => {
       });
     }
 
+    const finalHtml = (() => {
+      if (trackingLogId) {
+        return appendTrackingPixel(ensureHtmlBody(text, html), trackingLogId);
+      }
+      if (workspace === "openhouse" && submissionId) {
+        return appendOpenHouseTrackingPixel(ensureHtmlBody(text, html), submissionId);
+      }
+      return html;
+    })();
+
     const rfc822 = buildRfc822Message({
       from: fromHeader,
       to,
       subject,
       text,
-      html,
+      html: finalHtml,
       replyTo,
       inReplyTo: inReplyTo || null,
       references: references || null,

@@ -16,6 +16,10 @@ struct CRMGmailConnectView: View {
     @State private var errorMessage: String?
 
     @State private var connectedEmail: String?
+    @State private var gmailDisplayName: String?
+    @State private var mailSettings: EmailTemplateSettingsRecord?
+
+    private let settingsService = EmailTemplateSettingsService()
 
     var body: some View {
         EMScreen {
@@ -74,6 +78,15 @@ struct CRMGmailConnectView: View {
                             .disabled(isLoading || isStatusLoading)
 
                             if connectedEmail != nil {
+                                NavigationLink {
+                                    EmailTemplateFooterEditView(workspace: .crm)
+                                } label: {
+                                    Text("设置签名")
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(EMSecondaryButtonStyle())
+                                .disabled(isLoading)
+
                                 Button("断开连接") {
                                     Task { await disconnect() }
                                 }
@@ -91,6 +104,13 @@ struct CRMGmailConnectView: View {
                             Text("• 第一次连接会弹出 Google 授权页面（Internal 测试账号可用）。\n• 如需同步历史往来，我们会先同步最近一段时间（后续可调）。")
                                 .font(.subheadline)
                                 .foregroundStyle(EMTheme.ink2)
+
+                            if connectedEmail != nil {
+                                Divider().overlay(EMTheme.line)
+                                Text(mailSettingsSummary)
+                                    .font(.footnote)
+                                    .foregroundStyle(EMTheme.ink2)
+                            }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
@@ -102,12 +122,16 @@ struct CRMGmailConnectView: View {
         }
         .navigationTitle("Gmail")
         .navigationBarTitleDisplayMode(.inline)
-.task {
+        .task {
             await loadStatus()
+            await loadMailSettings()
             if autoStartConnect, connectedEmail == nil {
                 // 若未配置 OAuth，会在 service 里给出友好错误。
                 await connectIfNeeded()
             }
+        }
+        .onAppear {
+            Task { await loadMailSettings() }
         }
         .onTapGesture { hideKeyboard() }
     }
@@ -119,9 +143,11 @@ struct CRMGmailConnectView: View {
         do {
             let status = try await CRMGmailIntegrationService().status()
             connectedEmail = status.email
+            gmailDisplayName = normalizedSenderDisplayName(status.displayName)
             if let email = status.email {
                 onConnected?(email)
             }
+            await loadMailSettings()
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -144,6 +170,7 @@ struct CRMGmailConnectView: View {
             if let email = status.email {
                 onConnected?(email)
             }
+            await loadMailSettings()
         } catch {
             errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
         }
@@ -161,6 +188,42 @@ struct CRMGmailConnectView: View {
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    private func loadMailSettings() async {
+        do {
+            mailSettings = try await settingsService.getSettings(workspace: .crm)
+        } catch {
+            // Keep Gmail screen available even if settings lookup fails.
+        }
+    }
+
+    private var mailSettingsSummary: String {
+        let sender = normalizedSenderDisplayName(gmailDisplayName)
+            ?? normalizedSenderDisplayName(mailSettings?.fromName)
+        let footerPlain = mailSettings?.footerText.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        if sender == nil && footerPlain.isEmpty {
+            return "连接 Gmail 后会自动带入发件人姓名；签名可在这里设置。"
+        }
+
+        var parts: [String] = []
+        if let sender {
+            parts.append("发件人：\(sender)")
+        }
+        if !footerPlain.isEmpty {
+            parts.append("签名已设置")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func normalizedSenderDisplayName(_ raw: String?) -> String? {
+        let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.caseInsensitiveCompare("EstateMate") == .orderedSame {
+            return nil
+        }
+        return trimmed
     }
 }
 

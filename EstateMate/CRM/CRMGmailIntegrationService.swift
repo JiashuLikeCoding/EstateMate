@@ -12,6 +12,7 @@ import Supabase
 final class CRMGmailIntegrationService {
     struct Status: Codable, Hashable {
         var email: String?
+        var displayName: String?
         var connected: Bool
     }
 
@@ -234,21 +235,84 @@ final class CRMGmailIntegrationService {
         subject: String,
         text: String,
         html: String?,
-        submissionId: String,
+        submissionId: UUID,
         threadId: String?,
         inReplyTo: String?,
-        references: String?
+        references: String?,
+        trackingLogId: UUID? = nil
     ) async throws -> SendResponse {
+        try await sendMessage(
+            to: to,
+            subject: subject,
+            text: text,
+            html: html,
+            submissionId: submissionId,
+            threadId: threadId,
+            inReplyTo: inReplyTo,
+            references: references,
+            trackingLogId: trackingLogId,
+            fromName: nil,
+            attachments: [],
+            workspace: .openhouse
+        )
+    }
+
+    func sendMessage(
+        to: String,
+        subject: String,
+        text: String,
+        html: String?,
+        submissionId: UUID,
+        threadId: String?,
+        inReplyTo: String?,
+        references: String?,
+        trackingLogId: UUID? = nil,
+        fromName: String?,
+        attachments: [EmailTemplateAttachment] = [],
+        workspace: EstateMateWorkspaceKind = .openhouse
+    ) async throws -> SendResponse {
+        struct Attachment: Encodable {
+            let storagePath: String
+            let filename: String
+            let mimeType: String?
+            let sizeBytes: Int?
+
+            enum CodingKeys: String, CodingKey {
+                case storagePath = "storage_path"
+                case filename
+                case mimeType = "mime_type"
+                case sizeBytes = "size_bytes"
+            }
+        }
+
         struct Body: Encodable {
             let to: String
             let subject: String
             let text: String
             let html: String?
             let fromName: String?
+            let attachments: [Attachment]
+            let workspace: String
             let submissionId: String
             let threadId: String?
             let inReplyTo: String?
             let references: String?
+            let trackingLogId: String?
+
+            enum CodingKeys: String, CodingKey {
+                case to
+                case subject
+                case text
+                case html
+                case fromName
+                case attachments
+                case workspace
+                case submissionId = "submissionId"
+                case threadId
+                case inReplyTo
+                case references
+                case trackingLogId = "trackingLogId"
+            }
         }
         return try await invokeWithTimeout(
             "gmail_send",
@@ -257,11 +321,21 @@ final class CRMGmailIntegrationService {
                 subject: subject,
                 text: text,
                 html: html,
-                fromName: nil,
-                submissionId: submissionId,
+                fromName: fromName,
+                attachments: attachments.map {
+                    Attachment(
+                        storagePath: $0.storagePath,
+                        filename: $0.filename,
+                        mimeType: $0.mimeType,
+                        sizeBytes: $0.sizeBytes
+                    )
+                },
+                workspace: workspace.rawValue,
+                submissionId: submissionId.uuidString,
                 threadId: threadId,
                 inReplyTo: inReplyTo,
-                references: references
+                references: references,
+                trackingLogId: trackingLogId?.uuidString
             )
         )
     }
@@ -321,6 +395,9 @@ final class CRMGmailIntegrationService {
         }
 
         let scopes: [String] = [
+            "openid",
+            "email",
+            "profile",
             "https://www.googleapis.com/auth/gmail.readonly",
             "https://www.googleapis.com/auth/gmail.send"
         ]

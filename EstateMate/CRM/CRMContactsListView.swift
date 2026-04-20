@@ -8,6 +8,11 @@
 import SwiftUI
 
 struct CRMContactsListView: View {
+    private struct ExportFile: Identifiable {
+        let id = UUID()
+        let url: URL
+    }
+
     struct ContactNavTarget: Identifiable, Equatable, Hashable {
         let id: UUID
     }
@@ -24,16 +29,19 @@ struct CRMContactsListView: View {
     @State private var isSelecting = false
     @State private var selectedIds = Set<UUID>()
 
-    // 筛选功能暂时移除（后续再加）
-    // @State private var showFilterSheet = false
-    // @State private var filter = ContactsFilter()
-    // @State private var participatedContactIds: Set<UUID>? = nil
+    @State private var showFilterSheet = false
+    @State private var filter = ContactsFilter()
+    @State private var participatedContactIds: Set<UUID>? = nil
+    @State private var isFilterLoading = false
+    @State private var filterErrorMessage: String?
 
     @State private var showDeleteConfirm = false
     @State private var showBulkEditSheet = false
 
     @State private var showBulkEmailSheet = false
     @State private var bulkEmailError: String? = nil
+    @State private var exportErrorMessage: String?
+    @State private var exportFile: ExportFile?
 
     @State private var navigateToContact: ContactNavTarget? = nil
 
@@ -55,11 +63,10 @@ struct CRMContactsListView: View {
         var mustHavePhone: Bool = false
 
         /// address filters
-        var addressContains: String = ""
+        var selectedInterestedAddresses: Set<String> = []
         var mustHaveAddress: Bool = false
 
         /// tag filters
-        var tagContains: String = ""
         var selectedTags: Set<String> = []
 
         var isActive: Bool {
@@ -71,8 +78,7 @@ struct CRMContactsListView: View {
             mustHaveEmail ||
             mustHavePhone ||
             mustHaveAddress ||
-            !addressContains.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-            !tagContains.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+            !selectedInterestedAddresses.isEmpty ||
             !selectedTags.isEmpty
         }
     }
@@ -84,6 +90,10 @@ struct CRMContactsListView: View {
                     headerRow
 
                     searchRow
+
+                    if filter.isActive || isFilterLoading || filterErrorMessage != nil {
+                        filterStatusCard
+                    }
 
                     if let errorMessage {
                         EMCard {
@@ -169,7 +179,11 @@ struct CRMContactsListView: View {
         .refreshable {
             await reload()
         }
-        // 筛选 sheet 暂时移除（后续再加）
+        .sheet(isPresented: $showFilterSheet) {
+            CRMContactsFilterSheet(filter: $filter, allTags: allTags, allInterestedAddresses: allInterestedAddresses) { eventId in
+                Task { await loadParticipatedContactIds(for: eventId) }
+            }
+        }
         .confirmationDialog(
             "删除客户",
             isPresented: $showDeleteConfirm,
@@ -190,8 +204,7 @@ struct CRMContactsListView: View {
         .sheet(isPresented: $showBulkEmailSheet) {
             NavigationStack {
                 CRMBulkEmailComposeView(
-                    recipients: bulkEmailRecipients,
-                    skippedNoEmail: bulkEmailSkippedNoEmail
+                    selectedContacts: bulkEmailSelectedContacts
                 )
             }
         }
@@ -201,6 +214,18 @@ struct CRMContactsListView: View {
             }
         } message: {
             Text(bulkEmailError ?? "")
+        }
+        .alert("导出 CSV", isPresented: Binding(get: { exportErrorMessage != nil }, set: { v in if !v { exportErrorMessage = nil } })) {
+            Button("好的", role: .cancel) {
+                exportErrorMessage = nil
+            }
+        } message: {
+            Text(exportErrorMessage ?? "")
+        }
+        .sheet(item: $exportFile, onDismiss: {
+            exportFile = nil
+        }) { file in
+            CRMContactsShareSheet(activityItems: [file.url])
         }
         .safeAreaInset(edge: .bottom) {
             if isSelecting {
@@ -226,6 +251,21 @@ struct CRMContactsListView: View {
             Spacer(minLength: 8)
 
             HStack(spacing: 12) {
+                Button {
+                    showFilterSheet = true
+                } label: {
+                    Text(filter.isActive ? "筛选中" : "筛选")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(filter.isActive ? EMTheme.accent : EMTheme.ink)
+                }
+
+                Button {
+                    exportContactsToCSV()
+                } label: {
+                    Text("导出 CSV")
+                        .font(.subheadline.weight(.semibold))
+                }
+
                 Button {
                     withAnimation(.snappy) {
                         isSelecting.toggle()
@@ -303,11 +343,73 @@ struct CRMContactsListView: View {
         }
     }
 
-    private var filteredContacts: [CRMContact] {
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return contacts }
+    private var filterStatusCard: some View {
+        EMCard {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text("筛选条件")
+                        .font(.headline)
+                        .foregroundStyle(EMTheme.ink)
 
-        return contacts.filter { c in
+                    Spacer()
+
+                    if isFilterLoading {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .scaleEffect(0.8)
+                            Text("筛选中…")
+                                .font(.footnote)
+                                .foregroundStyle(EMTheme.ink2)
+                        }
+                    } else {
+                        Text(filter.isActive ? "已启用" : "未启用")
+                            .font(.footnote)
+                            .foregroundStyle(EMTheme.ink2)
+                    }
+                }
+
+                if let filterErrorMessage {
+                    Text(filterErrorMessage)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                }
+
+                if filter.isActive {
+                    Text(filterSummaryText)
+                        .font(.footnote)
+                        .foregroundStyle(EMTheme.ink2)
+                } else {
+                    Text("先按条件缩小客户范围，再进行选择、群发、修改或删除。")
+                        .font(.footnote)
+                        .foregroundStyle(EMTheme.ink2)
+                }
+
+                HStack(spacing: 10) {
+                    Button("设置筛选") {
+                        showFilterSheet = true
+                    }
+                    .buttonStyle(EMSecondaryButtonStyle())
+
+                    if filter.isActive {
+                        Button("清空筛选") {
+                            filter = .init()
+                            participatedContactIds = nil
+                            filterErrorMessage = nil
+                        }
+                        .buttonStyle(EMSecondaryButtonStyle())
+                    }
+                }
+            }
+        }
+    }
+
+    private var filteredContacts: [CRMContact] {
+        let base = contacts.filter(matchesSelectionFilter)
+
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return base }
+
+        return base.filter { c in
             let hay = [
                 c.fullName,
                 c.phone,
@@ -326,22 +428,69 @@ struct CRMContactsListView: View {
         return set.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
     }
 
-    private var bulkEmailRecipients: [CRMBulkEmailComposeView.Recipient] {
-        let selected = contacts.filter { selectedIds.contains($0.id) }
-        return selected.compactMap { c in
-            let email = c.email.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !email.isEmpty else { return nil }
-            return CRMBulkEmailComposeView.Recipient(id: c.id, name: c.fullName, email: email)
-        }
-        .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    private var allInterestedAddresses: [String] {
+        let set = Set(contacts.flatMap { splitInterestedAddresses($0.address) })
+        return set.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
     }
 
-    private var bulkEmailSkippedNoEmail: [String] {
-        let selected = contacts.filter { selectedIds.contains($0.id) }
-        let out = selected
-            .filter { $0.email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            .map { $0.fullName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "（未命名）" : $0.fullName }
-        return out.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    private var bulkEmailSelectedContacts: [CRMContact] {
+        contacts.filter { selectedIds.contains($0.id) }
+    }
+
+    private var exportableContacts: [CRMContact] {
+        if isSelecting {
+            return filteredContacts.filter { selectedIds.contains($0.id) }
+        }
+        return filteredContacts
+    }
+
+    private var filteredIds: Set<UUID> {
+        Set(filteredContacts.map { $0.id })
+    }
+
+    private var isAllFilteredSelected: Bool {
+        !filteredIds.isEmpty && selectedIds.isSuperset(of: filteredIds)
+    }
+
+    private var filterSummaryText: String {
+        var parts: [String] = []
+
+        if let stage = filter.stage {
+            parts.append("阶段：\(stage.displayName)")
+        }
+        if let source = filter.source {
+            parts.append("来源：\(source.displayName)")
+        }
+        if let from = filter.createdFrom {
+            parts.append("开始：\(CRMDate.shortDate.string(from: from))")
+        }
+        if let to = filter.createdTo {
+            parts.append("结束：\(CRMDate.shortDate.string(from: to))")
+        }
+        if filter.participatedEventId != nil {
+            parts.append("参与活动")
+        }
+        if filter.mustHaveEmail {
+            parts.append("有邮箱")
+        }
+        if filter.mustHavePhone {
+            parts.append("有电话")
+        }
+        if filter.mustHaveAddress {
+            parts.append("有地址")
+        }
+        if !filter.selectedInterestedAddresses.isEmpty {
+            parts.append("地址：\(filter.selectedInterestedAddresses.sorted().joined(separator: "、"))")
+        }
+
+        if !filter.selectedTags.isEmpty {
+            parts.append("标签：\(filter.selectedTags.sorted().joined(separator: "、"))")
+        }
+
+        if parts.isEmpty {
+            return "未设置筛选条件"
+        }
+        return parts.joined(separator: " · ")
     }
 
     private var bulkActionBar: some View {
@@ -349,16 +498,19 @@ struct CRMContactsListView: View {
             HStack(spacing: 10) {
                 Button {
                     // toggle all for current filter result
-                    let ids = Set(filteredContacts.map { $0.id })
-                    if selectedIds.isSuperset(of: ids) {
-                        selectedIds.subtract(ids)
+                    if isAllFilteredSelected {
+                        selectedIds.subtract(filteredIds)
                     } else {
-                        selectedIds.formUnion(ids)
+                        selectedIds.formUnion(filteredIds)
                     }
                 } label: {
-                    Text("全选/取消")
+                    Text(isAllFilteredSelected ? "取消全选" : "全选当前")
                 }
                 .buttonStyle(EMSecondaryButtonStyle())
+
+                Text("已选 \(selectedIds.count) 位")
+                    .font(.footnote)
+                    .foregroundStyle(EMTheme.ink2)
 
                 Spacer()
 
@@ -374,6 +526,14 @@ struct CRMContactsListView: View {
                     showBulkEditSheet = true
                 } label: {
                     Text("修改")
+                }
+                .buttonStyle(EMSecondaryButtonStyle())
+                .disabled(selectedIds.isEmpty)
+
+                Button {
+                    exportContactsToCSV()
+                } label: {
+                    Text("导出")
                 }
                 .buttonStyle(EMSecondaryButtonStyle())
                 .disabled(selectedIds.isEmpty)
@@ -398,6 +558,85 @@ struct CRMContactsListView: View {
             selectedIds.remove(id)
         } else {
             selectedIds.insert(id)
+        }
+    }
+
+    private func matchesSelectionFilter(_ contact: CRMContact) -> Bool {
+        guard filter.isActive else { return true }
+
+        if let stage = filter.stage, contact.stage != stage {
+            return false
+        }
+
+        if let source = filter.source, contact.source != source {
+            return false
+        }
+
+        if let createdFrom = filter.createdFrom, contact.createdAt < createdFrom.startOfDay {
+            return false
+        }
+
+        if let createdTo = filter.createdTo, contact.createdAt > createdTo.endOfDay {
+            return false
+        }
+
+        if filter.mustHaveEmail, contact.email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return false
+        }
+
+        if filter.mustHavePhone, contact.phone.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return false
+        }
+
+        let address = contact.address.trimmingCharacters(in: .whitespacesAndNewlines)
+        if filter.mustHaveAddress, address.isEmpty {
+            return false
+        }
+        if !filter.selectedInterestedAddresses.isEmpty {
+            let addresses = Set(splitInterestedAddresses(contact.address).map { $0.lowercased() })
+            let selectedAddresses = Set(filter.selectedInterestedAddresses.map { $0.lowercased() })
+            if addresses.isDisjoint(with: selectedAddresses) {
+                return false
+            }
+        }
+
+        let tags = contact.tags ?? []
+        let normalizedTags = tags.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+
+        if !filter.selectedTags.isEmpty {
+            let selectedTagsLower = Set(filter.selectedTags.map { $0.lowercased() })
+            let contactTagsLower = Set(normalizedTags.map { $0.lowercased() })
+            if !selectedTagsLower.isSubset(of: contactTagsLower) {
+                return false
+            }
+        }
+
+        if filter.participatedEventId != nil {
+            guard let participatedContactIds else { return false }
+            if !participatedContactIds.contains(contact.id) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    private func loadParticipatedContactIds(for eventId: UUID?) async {
+        filterErrorMessage = nil
+
+        guard let eventId else {
+            participatedContactIds = nil
+            return
+        }
+
+        isFilterLoading = true
+        defer { isFilterLoading = false }
+
+        do {
+            participatedContactIds = try await service.listContactIdsParticipated(eventId: eventId)
+        } catch {
+            participatedContactIds = []
+            filterErrorMessage = "活动筛选加载失败：\(error.localizedDescription)"
         }
     }
 
@@ -498,169 +737,108 @@ struct CRMContactsListView: View {
             errorMessage = "加载失败：\(error.localizedDescription)"
         }
     }
+
+    private func exportContactsToCSV() {
+        hideKeyboard()
+
+        let rows = exportableContacts
+        guard !rows.isEmpty else {
+            exportErrorMessage = isSelecting ? "请先选择至少 1 位客户再导出。" : "当前没有可导出的客户。"
+            return
+        }
+
+        let header = ["姓名", "邮箱", "电话", "感兴趣的房源", "标签", "备注", "阶段", "来源"]
+        let csvRows = rows.map { contact in
+            [
+                contact.fullName.trimmingCharacters(in: .whitespacesAndNewlines),
+                contact.email.trimmingCharacters(in: .whitespacesAndNewlines),
+                contact.phone.trimmingCharacters(in: .whitespacesAndNewlines),
+                splitInterestedAddresses(contact.address).joined(separator: " | "),
+                (contact.tags ?? []).joined(separator: " | "),
+                contact.notes.trimmingCharacters(in: .whitespacesAndNewlines),
+                contact.stage.displayName,
+                contact.source.displayName
+            ]
+        }
+
+        let csv = ([header] + csvRows)
+            .map { row in row.map(csvEscaped).joined(separator: ",") }
+            .joined(separator: "\r\n")
+
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let filename = "contacts-export-\(formatter.string(from: Date())).csv"
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(filename)
+
+        do {
+            try ("\u{FEFF}" + csv).write(to: url, atomically: true, encoding: .utf8)
+            exportFile = ExportFile(url: url)
+        } catch {
+            exportErrorMessage = "导出失败：\(error.localizedDescription)"
+        }
+    }
 }
 
 private struct CRMContactsFilterSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Binding var filter: CRMContactsListView.ContactsFilter
     let allTags: [String]
+    let allInterestedAddresses: [String]
     let onChangeParticipatedEvent: (_ eventId: UUID?) -> Void
-
-    @State private var showEventPicker = false
 
     var body: some View {
         NavigationStack {
             EMScreen {
                 List {
-                    Section("添加时间") {
-                        DatePicker(
-                            "开始日期",
-                            selection: Binding(get: {
-                                filter.createdFrom ?? Date()
-                            }, set: { v in
-                                filter.createdFrom = v
-                            }),
-                            displayedComponents: .date
-                        )
-                        .opacity(filter.createdFrom == nil ? 0.45 : 1)
-
-                        Button(filter.createdFrom == nil ? "设置开始日期" : "清除开始日期") {
-                            if filter.createdFrom == nil {
-                                filter.createdFrom = Date()
-                            } else {
-                                filter.createdFrom = nil
-                            }
-                        }
-                        .foregroundStyle(EMTheme.ink2)
-
-                        DatePicker(
-                            "结束日期",
-                            selection: Binding(get: {
-                                filter.createdTo ?? Date()
-                            }, set: { v in
-                                filter.createdTo = v
-                            }),
-                            displayedComponents: .date
-                        )
-                        .opacity(filter.createdTo == nil ? 0.45 : 1)
-
-                        Button(filter.createdTo == nil ? "设置结束日期" : "清除结束日期") {
-                            if filter.createdTo == nil {
-                                filter.createdTo = Date()
-                            } else {
-                                filter.createdTo = nil
-                            }
-                        }
-                        .foregroundStyle(EMTheme.ink2)
-
-                        Button("最近 7 天") {
-                            filter.createdFrom = Calendar.current.date(byAdding: .day, value: -7, to: Date())
-                            filter.createdTo = Date()
-                        }
-                        .foregroundStyle(EMTheme.ink2)
-
-                        Button("最近 30 天") {
-                            filter.createdFrom = Calendar.current.date(byAdding: .day, value: -30, to: Date())
-                            filter.createdTo = Date()
-                        }
-                        .foregroundStyle(EMTheme.ink2)
-                    }
-
-                    Section("参与的活动") {
-                        Button {
-                            showEventPicker = true
+                    Section("选择筛选方式") {
+                        NavigationLink {
+                            CRMContactsDateFilterDetailView(filter: $filter)
                         } label: {
-                            HStack {
-                                Text("活动")
-                                Spacer()
-                                Text(filter.participatedEventId == nil ? "不限制" : "已选择")
-                                    .foregroundStyle(EMTheme.ink2)
-                            }
+                            filterEntryRow(title: "添加时间", summary: dateSummaryText)
                         }
 
-                        if filter.participatedEventId != nil {
-                            Button("清除活动筛选") {
-                                filter.participatedEventId = nil
-                                onChangeParticipatedEvent(nil)
-                            }
-                            .foregroundStyle(EMTheme.ink2)
-                        }
-                    }
-
-                    Section("阶段") {
-                        Picker("阶段", selection: Binding(get: {
-                            filter.stage ?? CRMContactStage.newLead
-                        }, set: { newValue in
-                            filter.stage = newValue
-                        })) {
-                            Text("（不限制）").tag(CRMContactStage.newLead)
-                            ForEach(CRMContactStage.allCases, id: \.self) { s in
-                                Text(s.displayName).tag(s)
-                            }
-                        }
-                        Button("清除阶段（不限制）") { filter.stage = nil }
-                            .foregroundStyle(EMTheme.ink2)
-                    }
-
-                    Section("来源") {
-                        Picker("来源", selection: Binding(get: {
-                            filter.source ?? CRMContactSource.manual
-                        }, set: { newValue in
-                            filter.source = newValue
-                        })) {
-                            Text("（不限制）").tag(CRMContactSource.manual)
-                            ForEach(CRMContactSource.allCases, id: \.self) { s in
-                                Text(s.displayName).tag(s)
-                            }
-                        }
-                        Button("清除来源（不限制）") { filter.source = nil }
-                            .foregroundStyle(EMTheme.ink2)
-                    }
-
-                    Section("感兴趣的地址") {
-                        HStack {
-                            Text("地址包含")
-                            Spacer()
-                            TextField("例如：Finch / 50 Morecambe", text: $filter.addressContains)
-                                .multilineTextAlignment(.trailing)
-                                .textInputAutocapitalization(.sentences)
-                                .autocorrectionDisabled(false)
+                        NavigationLink {
+                            CRMContactsEventFilterDetailView(
+                                selectedEventId: $filter.participatedEventId,
+                                onChangeParticipatedEvent: onChangeParticipatedEvent
+                            )
+                        } label: {
+                            filterEntryRow(title: "参与的活动", summary: filter.participatedEventId == nil ? "未设置" : "已选择")
                         }
 
-                        Button(filter.addressContains.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "快速：清空" : "清除地址包含") {
-                            filter.addressContains = ""
-                        }
-                        .foregroundStyle(EMTheme.ink2)
-                    }
-
-                    Section("标签") {
-                        HStack {
-                            Text("标签包含")
-                            Spacer()
-                            TextField("例如：高意向", text: $filter.tagContains)
-                                .multilineTextAlignment(.trailing)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
+                        NavigationLink {
+                            CRMContactsStageFilterDetailView(selectedStage: $filter.stage)
+                        } label: {
+                            filterEntryRow(title: "阶段", summary: filter.stage?.displayName ?? "未设置")
                         }
 
-                        if !allTags.isEmpty {
-                            NavigationLink {
-                                CRMContactsTagsPickerView(allTags: allTags, selected: $filter.selectedTags)
-                            } label: {
-                                HStack {
-                                    Text("选择标签")
-                                    Spacer()
-                                    Text(filter.selectedTags.isEmpty ? "不限" : "已选 \(filter.selectedTags.count)")
-                                        .foregroundStyle(EMTheme.ink2)
-                                }
-                            }
+                        NavigationLink {
+                            CRMContactsSourceFilterDetailView(selectedSource: $filter.source)
+                        } label: {
+                            filterEntryRow(title: "来源", summary: filter.source?.displayName ?? "未设置")
                         }
-                    }
 
-                    Section("条件") {
-                        Toggle("必须有邮箱", isOn: $filter.mustHaveEmail)
-                        Toggle("必须有电话", isOn: $filter.mustHavePhone)
-                        Toggle("必须有感兴趣地址", isOn: $filter.mustHaveAddress)
+                        NavigationLink {
+                            CRMContactsInterestedAddressFilterDetailView(
+                                selectedAddresses: $filter.selectedInterestedAddresses,
+                                allInterestedAddresses: allInterestedAddresses
+                            )
+                        } label: {
+                            filterEntryRow(title: "感兴趣的地址", summary: addressSummaryText)
+                        }
+
+                        NavigationLink {
+                            CRMContactsTagFilterDetailView(filter: $filter, allTags: allTags)
+                        } label: {
+                            filterEntryRow(title: "标签", summary: tagSummaryText)
+                        }
+
+                        NavigationLink {
+                            CRMContactsConditionFilterDetailView(filter: $filter)
+                        } label: {
+                            filterEntryRow(title: "其他条件", summary: conditionSummaryText)
+                        }
                     }
 
                     Section {
@@ -681,17 +859,399 @@ private struct CRMContactsFilterSheet: View {
                     Button("完成") { dismiss() }
                 }
             }
-            .sheet(isPresented: $showEventPicker) {
-                CRMContactsEventPickerView(currentEventId: filter.participatedEventId) { ev in
-                    filter.participatedEventId = ev?.id
-                    onChangeParticipatedEvent(ev?.id)
+        }
+    }
+
+    private func filterEntryRow(title: String, summary: String) -> some View {
+        HStack {
+            Text(title)
+            Spacer()
+            Text(summary)
+                .foregroundStyle(EMTheme.ink2)
+                .lineLimit(1)
+        }
+    }
+
+    private var dateSummaryText: String {
+        var parts: [String] = []
+        if let from = filter.createdFrom {
+            parts.append("从 \(CRMDate.shortDate.string(from: from))")
+        }
+        if let to = filter.createdTo {
+            parts.append("到 \(CRMDate.shortDate.string(from: to))")
+        }
+        return parts.isEmpty ? "未设置" : parts.joined(separator: " ")
+    }
+
+    private var addressSummaryText: String {
+        if filter.selectedInterestedAddresses.isEmpty {
+            return "未设置"
+        }
+        return "已选 \(filter.selectedInterestedAddresses.count) 个"
+    }
+
+    private var tagSummaryText: String {
+        if !filter.selectedTags.isEmpty {
+            return "已选 \(filter.selectedTags.count) 个"
+        }
+        return "未设置"
+    }
+
+    private var conditionSummaryText: String {
+        var parts: [String] = []
+        if filter.mustHaveEmail { parts.append("有邮箱") }
+        if filter.mustHavePhone { parts.append("有电话") }
+        if filter.mustHaveAddress { parts.append("有地址") }
+        return parts.isEmpty ? "未设置" : parts.joined(separator: " · ")
+    }
+}
+
+private struct CRMContactsDateFilterDetailView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Binding var filter: CRMContactsListView.ContactsFilter
+
+    var body: some View {
+        List {
+            Section("开始日期") {
+                DatePicker(
+                    "开始日期",
+                    selection: Binding(get: {
+                        filter.createdFrom ?? Date()
+                    }, set: { v in
+                        filter.createdFrom = v
+                    }),
+                    displayedComponents: .date
+                )
+                .opacity(filter.createdFrom == nil ? 0.45 : 1)
+
+                Button(filter.createdFrom == nil ? "设置开始日期" : "清除开始日期") {
+                    if filter.createdFrom == nil {
+                        filter.createdFrom = Date()
+                    } else {
+                        filter.createdFrom = nil
+                    }
                 }
+                .foregroundStyle(EMTheme.ink2)
+            }
+
+            Section("结束日期") {
+                DatePicker(
+                    "结束日期",
+                    selection: Binding(get: {
+                        filter.createdTo ?? Date()
+                    }, set: { v in
+                        filter.createdTo = v
+                    }),
+                    displayedComponents: .date
+                )
+                .opacity(filter.createdTo == nil ? 0.45 : 1)
+
+                Button(filter.createdTo == nil ? "设置结束日期" : "清除结束日期") {
+                    if filter.createdTo == nil {
+                        filter.createdTo = Date()
+                    } else {
+                        filter.createdTo = nil
+                    }
+                }
+                .foregroundStyle(EMTheme.ink2)
+            }
+
+            Section("快捷设置") {
+                Button("最近 7 天") {
+                    filter.createdFrom = Calendar.current.date(byAdding: .day, value: -7, to: Date())
+                    filter.createdTo = Date()
+                }
+                .foregroundStyle(EMTheme.ink2)
+
+                Button("最近 30 天") {
+                    filter.createdFrom = Calendar.current.date(byAdding: .day, value: -30, to: Date())
+                    filter.createdTo = Date()
+                }
+                .foregroundStyle(EMTheme.ink2)
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .background(EMTheme.paper)
+        .navigationTitle("添加时间")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("完成") { dismiss() }
+            }
+        }
+    }
+}
+
+private struct CRMContactsEventFilterDetailView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Binding var selectedEventId: UUID?
+    let onChangeParticipatedEvent: (_ eventId: UUID?) -> Void
+
+    @State private var showEventPicker = false
+
+    var body: some View {
+        List {
+            Section {
+                Button {
+                    showEventPicker = true
+                } label: {
+                    HStack {
+                        Text("选择活动")
+                        Spacer()
+                        Text(selectedEventId == nil ? "不限制" : "已选择")
+                            .foregroundStyle(EMTheme.ink2)
+                    }
+                }
+
+                if selectedEventId != nil {
+                    Button("清除活动筛选") {
+                        selectedEventId = nil
+                        onChangeParticipatedEvent(nil)
+                    }
+                    .foregroundStyle(EMTheme.ink2)
+                }
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .background(EMTheme.paper)
+        .navigationTitle("参与的活动")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("完成") { dismiss() }
+            }
+        }
+        .sheet(isPresented: $showEventPicker) {
+            CRMContactsEventPickerView(currentEventId: selectedEventId) { ev in
+                selectedEventId = ev?.id
+                onChangeParticipatedEvent(ev?.id)
+            }
+        }
+    }
+}
+
+private struct CRMContactsStageFilterDetailView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Binding var selectedStage: CRMContactStage?
+
+    var body: some View {
+        List {
+            Button {
+                selectedStage = nil
+            } label: {
+                HStack {
+                    Text("（不限制）")
+                    Spacer()
+                    if selectedStage == nil {
+                        Image(systemName: "checkmark")
+                            .foregroundStyle(EMTheme.accent)
+                    }
+                }
+            }
+
+            Section("阶段") {
+                ForEach(CRMContactStage.allCases, id: \.self) { stage in
+                    Button {
+                        selectedStage = stage
+                    } label: {
+                        HStack {
+                            Text(stage.displayName)
+                            Spacer()
+                            if selectedStage == stage {
+                                Image(systemName: "checkmark")
+                                    .foregroundStyle(EMTheme.accent)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .background(EMTheme.paper)
+        .navigationTitle("阶段")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("完成") { dismiss() }
+            }
+        }
+    }
+}
+
+private struct CRMContactsSourceFilterDetailView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Binding var selectedSource: CRMContactSource?
+
+    var body: some View {
+        List {
+            Button {
+                selectedSource = nil
+            } label: {
+                HStack {
+                    Text("（不限制）")
+                    Spacer()
+                    if selectedSource == nil {
+                        Image(systemName: "checkmark")
+                            .foregroundStyle(EMTheme.accent)
+                    }
+                }
+            }
+
+            Section("来源") {
+                ForEach(CRMContactSource.allCases, id: \.self) { source in
+                    Button {
+                        selectedSource = source
+                    } label: {
+                        HStack {
+                            Text(source.displayName)
+                            Spacer()
+                            if selectedSource == source {
+                                Image(systemName: "checkmark")
+                                    .foregroundStyle(EMTheme.accent)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .background(EMTheme.paper)
+        .navigationTitle("来源")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("完成") { dismiss() }
+            }
+        }
+    }
+}
+
+private struct CRMContactsInterestedAddressFilterDetailView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Binding var selectedAddresses: Set<String>
+    let allInterestedAddresses: [String]
+
+    var body: some View {
+        List {
+            if allInterestedAddresses.isEmpty {
+                Text("当前客户里还没有可选的感兴趣地址。")
+                    .foregroundStyle(EMTheme.ink2)
+            } else {
+                Section("感兴趣的地址") {
+                    ForEach(allInterestedAddresses, id: \.self) { address in
+                        Button {
+                            if selectedAddresses.contains(address) {
+                                selectedAddresses.remove(address)
+                            } else {
+                                selectedAddresses.insert(address)
+                            }
+                        } label: {
+                            HStack {
+                                Text(address)
+                                Spacer()
+                                if selectedAddresses.contains(address) {
+                                    Image(systemName: "checkmark")
+                                        .foregroundStyle(EMTheme.accent)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !selectedAddresses.isEmpty {
+                Section {
+                    Button("清除已选地址") {
+                        selectedAddresses.removeAll()
+                    }
+                    .foregroundStyle(EMTheme.ink2)
+                }
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .background(EMTheme.paper)
+        .navigationTitle("感兴趣的地址")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("完成") { dismiss() }
+            }
+        }
+    }
+}
+
+private struct CRMContactsTagFilterDetailView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Binding var filter: CRMContactsListView.ContactsFilter
+    let allTags: [String]
+
+    var body: some View {
+        List {
+            Section("选择标签") {
+                if allTags.isEmpty {
+                    Text("当前没有可选标签。")
+                        .foregroundStyle(EMTheme.ink2)
+                } else {
+                    NavigationLink {
+                        CRMContactsTagsPickerView(allTags: allTags, selected: $filter.selectedTags)
+                    } label: {
+                        HStack {
+                            Text("选择标签")
+                            Spacer()
+                            Text(filter.selectedTags.isEmpty ? "不限" : "已选 \(filter.selectedTags.count)")
+                                .foregroundStyle(EMTheme.ink2)
+                        }
+                    }
+                }
+            }
+
+            if !filter.selectedTags.isEmpty {
+                Section {
+                    Button("清除已选标签") {
+                        filter.selectedTags.removeAll()
+                    }
+                    .foregroundStyle(EMTheme.ink2)
+                }
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .background(EMTheme.paper)
+        .navigationTitle("标签")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("完成") { dismiss() }
+            }
+        }
+    }
+}
+
+private struct CRMContactsConditionFilterDetailView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Binding var filter: CRMContactsListView.ContactsFilter
+
+    var body: some View {
+        List {
+            Section("条件") {
+                Toggle("必须有邮箱", isOn: $filter.mustHaveEmail)
+                Toggle("必须有电话", isOn: $filter.mustHavePhone)
+                Toggle("必须有感兴趣地址", isOn: $filter.mustHaveAddress)
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .background(EMTheme.paper)
+        .navigationTitle("其他条件")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("完成") { dismiss() }
             }
         }
     }
 }
 
 private struct CRMContactsTagsPickerView: View {
+    @Environment(\.dismiss) private var dismiss
     let allTags: [String]
     @Binding var selected: Set<String>
 
@@ -720,6 +1280,11 @@ private struct CRMContactsTagsPickerView: View {
         .background(EMTheme.paper)
         .navigationTitle("选择标签")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("完成") { dismiss() }
+            }
+        }
     }
 }
 
@@ -848,24 +1413,6 @@ private struct CRMContactCardContent: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func splitInterestedAddresses(_ raw: String) -> [String] {
-        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if s.isEmpty { return [] }
-
-        // 不用逗号拆分（地址里常见逗号）。
-        let normalized = s
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-            .replacingOccurrences(of: ";", with: "\n")
-            .replacingOccurrences(of: "；", with: "\n")
-            .replacingOccurrences(of: "|", with: "\n")
-            .replacingOccurrences(of: "、", with: "\n")
-
-        return normalized
-            .split(separator: "\n")
-            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-    }
 }
 
 enum CRMDate {
@@ -884,6 +1431,43 @@ enum CRMDate {
         f.timeStyle = .none
         return f
     }()
+}
+
+private func splitInterestedAddresses(_ raw: String) -> [String] {
+    let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if s.isEmpty { return [] }
+
+    // 不用逗号拆分（地址里常见逗号）。
+    let normalized = s
+        .replacingOccurrences(of: "\r\n", with: "\n")
+        .replacingOccurrences(of: "\r", with: "\n")
+        .replacingOccurrences(of: ";", with: "\n")
+        .replacingOccurrences(of: "；", with: "\n")
+        .replacingOccurrences(of: "|", with: "\n")
+        .replacingOccurrences(of: "、", with: "\n")
+
+    return normalized
+        .split(separator: "\n")
+        .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+}
+
+private func csvEscaped(_ value: String) -> String {
+    let normalized = value
+        .replacingOccurrences(of: "\r\n", with: "\n")
+        .replacingOccurrences(of: "\r", with: "\n")
+    let escaped = normalized.replacingOccurrences(of: "\"", with: "\"\"")
+    return "\"\(escaped)\""
+}
+
+private struct CRMContactsShareSheet: UIViewControllerRepresentable {
+    let activityItems: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
 #Preview {

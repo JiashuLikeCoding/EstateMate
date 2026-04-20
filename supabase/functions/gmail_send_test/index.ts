@@ -199,6 +199,20 @@ function envRequired(name: string): string {
   return v;
 }
 
+function normalizeSenderName(value: string | null | undefined): string | null {
+  const trimmed = (value ?? "").trim();
+  if (!trimmed) return null;
+  if (trimmed.toLowerCase() === "estatemate") return null;
+  return trimmed;
+}
+
+function fallbackSenderNameFromEmail(email: string | null | undefined): string | null {
+  const trimmed = (email ?? "").trim();
+  if (!trimmed.includes("@")) return null;
+  const localPart = trimmed.split("@")[0]?.trim() ?? "";
+  return localPart || null;
+}
+
 function googleClientConfig() {
   const clientId = envOptional("GOOGLE_OAUTH_CLIENT_ID") ?? envRequired("GOOGLE_OAUTH_WEB_CLIENT_ID");
   const clientSecret = envOptional("GOOGLE_OAUTH_CLIENT_SECRET") ?? envOptional("GOOGLE_OAUTH_WEB_CLIENT_SECRET");
@@ -230,6 +244,22 @@ async function googleRefreshAccessToken(refreshToken: string) {
     expires_in: number;
     scope?: string;
     token_type: string;
+  };
+}
+
+async function fetchGoogleUserProfile(accessToken: string): Promise<{ email: string | null; name: string | null }> {
+  const res = await fetch("https://www.googleapis.com/oauth2/v2/userinfo", {
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+    },
+  });
+  if (!res.ok) {
+    return { email: null, name: null };
+  }
+  const json = await res.json();
+  return {
+    email: typeof json?.email === "string" ? json.email : null,
+    name: typeof json?.name === "string" ? json.name : null,
   };
 }
 
@@ -269,7 +299,7 @@ Deno.serve(async (req) => {
 
     const { data: conn, error: connErr } = await admin
       .from("gmail_connections")
-      .select("email,refresh_token")
+      .select("email,display_name,refresh_token")
       .eq("user_id", userId)
       .maybeSingle();
 
@@ -288,6 +318,20 @@ Deno.serve(async (req) => {
     }
 
     const token = await googleRefreshAccessToken(conn.refresh_token);
+    const profile = await fetchGoogleUserProfile(token.access_token);
+    const profileDisplayName = normalizeSenderName(profile.name);
+    const storedDisplayName = normalizeSenderName((conn as { display_name?: string | null })?.display_name);
+    const refreshedEmail = profile.email ?? conn.email ?? null;
+
+    if ((profile.email && profile.email !== conn.email) || profileDisplayName !== storedDisplayName) {
+      await admin
+        .from("gmail_connections")
+        .update({
+          email: refreshedEmail,
+          display_name: profileDisplayName ?? storedDisplayName,
+        })
+        .eq("user_id", userId);
+    }
 
     const { data: settings } = await admin
       .from("email_template_settings")
@@ -296,13 +340,16 @@ Deno.serve(async (req) => {
       .eq("workspace", workspace)
       .maybeSingle();
 
-    const displayName = fromName
-      || (settings?.from_name as string | undefined)?.trim()
-      || envOptional("GMAIL_FROM_NAME")
+    const displayName = normalizeSenderName(fromName)
+      || normalizeSenderName((settings?.from_name as string | undefined))
+      || profileDisplayName
+      || storedDisplayName
+      || normalizeSenderName(envOptional("GMAIL_FROM_NAME"))
+      || fallbackSenderNameFromEmail(refreshedEmail ?? user!.email ?? null)
       || "EstateMate";
 
-    const fromHeader = conn.email
-      ? `${displayName} <${conn.email}>`
+    const fromHeader = (refreshedEmail ?? conn.email)
+      ? `${displayName} <${refreshedEmail ?? conn.email}>`
       : (user!.email ?? "me");
 
     const replyTo = user!.email ?? null;

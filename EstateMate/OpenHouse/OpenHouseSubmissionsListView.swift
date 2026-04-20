@@ -9,6 +9,7 @@ import Supabase
 
 struct OpenHouseSubmissionsListView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
 
     private let service = DynamicFormService()
     private let crmService = CRMService()
@@ -17,6 +18,7 @@ struct OpenHouseSubmissionsListView: View {
 
     @State private var formsById: [UUID: FormRecord] = [:]
     @State private var submissions: [SubmissionV2] = []
+    @State private var autoEmailBySubmissionId: [UUID: OpenHouseAutoEmailRecord] = [:]
     @State private var isLoading = false
     @State private var errorMessage: String?
 
@@ -83,6 +85,12 @@ struct OpenHouseSubmissionsListView: View {
                                         Text(s.createdAt?.formatted(date: .abbreviated, time: .shortened) ?? "")
                                             .font(.footnote.weight(.medium))
                                             .foregroundStyle(EMTheme.ink2)
+
+                                        if let autoEmail = autoEmailBySubmissionId[s.id] {
+                                            Text(autoEmailStatusText(autoEmail))
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(autoEmailStatusColor(autoEmail))
+                                        }
 
                                         Spacer()
 
@@ -187,6 +195,16 @@ struct OpenHouseSubmissionsListView: View {
             }
         }
         .navigationBarTitleDisplayMode(.inline)
+        .task {
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 20 * 1_000_000_000)
+                await refreshAutoEmailStatuses()
+            }
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            guard newPhase == .active else { return }
+            Task { await refreshAutoEmailStatuses() }
+        }
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
                 Button("返回") {
@@ -543,6 +561,7 @@ struct OpenHouseSubmissionsListView: View {
         defer { isLoading = false }
         do {
             submissions = try await service.listSubmissions(eventId: event.id)
+            await refreshAutoEmailStatuses()
 
             // Load forms needed to render submissions using the correct template.
             var ids: Set<UUID> = [event.formId]
@@ -571,6 +590,24 @@ struct OpenHouseSubmissionsListView: View {
         }
     }
 
+    private func refreshAutoEmailStatuses() async {
+        let ids = submissions.map(\.id)
+        guard !ids.isEmpty else {
+            autoEmailBySubmissionId = [:]
+            return
+        }
+
+        await service.reconcileAutoEmailDeliveryStatuses(submissionIds: ids)
+
+        var emailMap: [UUID: OpenHouseAutoEmailRecord] = [:]
+        for submissionId in ids {
+            if let record = try? await service.getAutoEmailStatus(submissionId: submissionId) {
+                emailMap[submissionId] = record
+            }
+        }
+        autoEmailBySubmissionId = emailMap
+    }
+
     private func deleteSelected() async {
         guard let s = selectedSubmission else { return }
         isLoading = true
@@ -584,6 +621,24 @@ struct OpenHouseSubmissionsListView: View {
             errorMessage = nil
         } catch {
             errorMessage = error.localizedDescription
+        }
+    }
+
+    private func autoEmailStatusText(_ record: OpenHouseAutoEmailRecord) -> String {
+        if record.openedAt != nil { return "已读" }
+        switch record.status {
+        case .failed: return "发送失败"
+        case .sent: return "已发送"
+        case .sending: return "发送中"
+        }
+    }
+
+    private func autoEmailStatusColor(_ record: OpenHouseAutoEmailRecord) -> Color {
+        if record.openedAt != nil { return .green }
+        switch record.status {
+        case .failed: return .red
+        case .sent: return EMTheme.ink2
+        case .sending: return EMTheme.accent
         }
     }
 
